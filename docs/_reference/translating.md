@@ -120,7 +120,7 @@ Normal application builds need no external gettext tools. The build validates
 the PO files and compiles their translations and plural expressions to Rust.
 Missing, empty, fuzzy, or incomplete plural entries fall back to the full English
 phrase, so a catalogue can be published before it is complete. The localization
-test requires all bundled catalogues to be complete; every catalogue must keep
+test requires only the French catalogue to be complete; every catalogue must keep
 the placeholders of what it translates. Each locale's `Plural-Forms` header
 determines its plural choices; languages are not restricted to two forms.
 

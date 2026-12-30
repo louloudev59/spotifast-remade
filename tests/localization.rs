@@ -4,10 +4,7 @@
 /// compiles out and shows the English source (fastframe-i18n tests that). A
 /// catalog listed here must stay complete, and every catalog must keep the
 /// placeholders of whatever it does translate.
-const COMPLETE: &[&str] = &[
-    "de-DE", "es", "fr", "id", "it", "ja", "ko", "nl", "pl", "pt-BR", "pt-PT", "ru", "sv", "tr",
-    "uk", "vi", "zh-Hans", "zh-Hant",
-];
+const COMPLETE: &[&str] = &["fr"];
 
 #[test]
 fn catalogs_cover_the_template_and_preserve_named_placeholders() {

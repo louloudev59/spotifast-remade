@@ -851,6 +851,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         )
         .when(!cfg!(target_os = "macos")),
         RowText::new(start_with_computer.clone(), start_detail).when(start_available),
+        RowText::new(
+     gettext(locale, "New songs in smart shuffle"),
+     gettext(
+         locale,
+         "How often a song you do not have yet plays. With 3, every third song is new.",
+            ),
+        ),
     ];
     for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12] {
         playback_rows[index].available &= built_in;
@@ -976,6 +983,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed() {
                     changed = true;
                     playback_dirty = true;
+                }
+            });
+            filtered_row(ui, &palette, &needle, &playback, &playback_rows[16], |ui| {
+                let mut every = app.settings.smart_shuffle_every();
+                let prefix = pgettext(locale, "smart shuffle", "1 in ");
+                let response = setting_slider(
+                    ui,
+                    &palette,
+                    &mut every,
+                    crate::settings::Settings::SMART_SHUFFLE_EVERY,
+                    |slider| slider,
+                    |value| value.prefix(prefix.as_ref()),
+                );
+                if response.changed() {
+                    app.settings.smart_shuffle_every = every;
+                    changed = true;
+                }
+                // Not at the values a drag only passes through.
+                if response.drag_stopped() || (response.changed() && !response.dragged()) {
+                    app.smart_shuffle_spacing_changed();
                 }
             });
             filtered_row(ui, &palette, &needle, &playback, &playback_rows[6], |ui| {

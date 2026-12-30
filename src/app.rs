@@ -29620,6 +29620,38 @@ mod tests {
     }
 
     #[test]
+    fn smart_shuffle_follows_the_spacing_in_settings() {
+        let mut app = smart_app();
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &["b", "c", "d", "e", "f"]
+                .map(|id| ["spotify:track:", id].concat())
+                .each_ref()
+                .map(String::as_str),
+        );
+        for id in ["new1", "new2", "new3"] {
+            app.saved.insert(format!("spotify:track:{id}"), false);
+        }
+        app.settings.smart_shuffle_every = 5;
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1", "new2", "new3"]);
+        assert_eq!(next_up(&app), ["b", "c", "d", "+new1", "e", "f"]);
+        app.settings.smart_shuffle_every = 4;
+        app.smart_shuffle_spacing_changed();
+        assert_eq!(next_up(&app), ["b", "c", "+new1", "d", "e", "f", "+new2"]);
+        assert!(app.manual_queue.is_empty());
+        // The playing song is the only one needed before a new one.
+        app.settings.smart_shuffle_every = 2;
+        app.smart_shuffle_spacing_changed();
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        // A value edited out of range in the file stays usable.
+        app.settings.smart_shuffle_every = 0;
+        assert_eq!(app.settings.smart_shuffle_every(), 2);
+        app.backend.shutdown();
+    }
+
+    #[test]
     fn smart_shuffle_mixes_in_songs_that_are_not_liked() {
         let mut app = smart_app();
         app.saved.insert("spotify:track:liked".into(), true);

@@ -24,7 +24,7 @@ L'application est écrite en Rust et n'embarque pas de navigateur.
 
 | Fonction | Détail |
 |---|---|
-| **Aléatoire intelligent** ✨ | Un titre sur trois est une découverte, tirée des radios Spotify et visible à l'avance dans la file. |
+| **Aléatoire intelligent** ✨ | Un titre sur trois (réglable) est une découverte, tirée des radios Spotify et visible à l'avance dans la file. |
 | **Statistiques d'écoute** | Écoutes faites dans l'app, profil stats.fm public ou tendances mondiales, avec import, export et image à partager. |
 | **Plein écran musical** | Pochette, paroles, commandes, horloge et titre suivant (touche `F`). |
 | **Interface** | Pochette floutée en arrière-plan et bibliothèque qui apparaît quand la souris touche le bord gauche. |
@@ -39,6 +39,9 @@ Le bouton aléatoire a trois états : **désactivé → aléatoire → aléatoir
 intelligent ✨ → désactivé**. L'app laisse de côté les titres de la playlist et
 ceux qu'elle sait déjà likés. Les titres que vous ajoutez vous-même à la file
 passent toujours en premier.
+
+Pour choisir la fréquence des découvertes, ouvrez les paramètres et réglez
+**Nouveaux titres en aléatoire intelligent**, de 1 titre sur 2 à 1 sur 20.
 
 Ce n'est pas le Smart Shuffle de Spotify, réservé à ses propres applications :
 les suggestions sont donc différentes.

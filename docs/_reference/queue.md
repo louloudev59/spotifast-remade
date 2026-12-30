@@ -176,7 +176,7 @@ For example, selecting B, C, B adds all three rows. A repeated click still
 counts once, and the notification reports only the rows actually added.
 
 **Smart shuffle** shows its coming songs in *Next up*, marked with a sparkle,
-as every third song. Each moves to *Playing next* just before its turn, once
+as every third song unless Settings says otherwise. Each moves to *Playing next* just before its turn, once
 you have no songs of your own there. Playing one early adds it to the queue. Turning it off, or starting another playlist,
 takes a waiting suggestion back out on this computer.
 

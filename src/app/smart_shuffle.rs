@@ -2,13 +2,11 @@
 //!
 //! Spotify keeps its own Smart Shuffle for its clients, so this one builds on
 //! the radio of the playing playlist, album or artist. While it is on, one
-//! song in three comes from that radio, never one the
-//! playlist or Liked Songs already holds. Songs queued by hand go first.
+//! song in every few, three unless Settings says otherwise, comes from that
+//! radio, never one the playlist or Liked Songs already holds. Songs queued by hand go first.
 
 use super::*;
 
-/// How many of the context's songs play between two suggestions.
-const SONGS_BETWEEN: u32 = 2;
 /// How long to wait for Spotify to say which found songs are liked. After
 /// that the songs known here decide.
 const LIKED_WAIT: Duration = Duration::from_secs(4);
@@ -71,6 +69,16 @@ impl App {
         self.smart_shuffle.on && self.shuffle_wanted
     }
 
+    /// How many of the context's songs play between two new ones.
+    fn songs_between(&self) -> u32 {
+        self.settings.smart_shuffle_every() - 1
+    }
+
+    /// Follows a new spacing from Settings: a new song may be due already.
+    pub fn smart_shuffle_spacing_changed(&mut self) {
+        self.offer_smart_song(true);
+    }
+
     /// Off, shuffle, smart shuffle, and off again.
     pub(super) fn cycle_shuffle(&mut self) {
         let shuffle = self
@@ -88,7 +96,7 @@ impl App {
     fn start_smart_shuffle(&mut self) {
         self.shuffle_wanted = true;
         self.smart_shuffle.on = true;
-        // The playing song is the first of three, the new one the third.
+        // The playing song counts as the first since the last new one.
         self.smart_shuffle.songs_since = 1;
         self.smart_shuffle.tries = 0;
 
@@ -300,7 +308,7 @@ impl App {
         }
         // The queue already shows the songs planned; only the turn is missing.
         if self.smart_shuffle.pending.is_some()
-            || self.smart_shuffle.songs_since < SONGS_BETWEEN
+            || self.smart_shuffle.songs_since < self.songs_between()
             || !self.manual_queue.is_empty()
         {
             self.smart_shuffle.ideas = ideas;
@@ -340,6 +348,7 @@ impl App {
             return own.collect();
         };
         let smart = &self.smart_shuffle;
+        let between = self.songs_between() as usize;
         // Known songs still to play before Next up, since the last new one.
         let before = match &smart.pending {
             Some(pending) => queue
@@ -350,7 +359,7 @@ impl App {
                 .map_or(queued, |at| queued - at - 1),
             None => smart.songs_since as usize + queued,
         };
-        let mut gap = (SONGS_BETWEEN as usize).saturating_sub(before);
+        let mut gap = between.saturating_sub(before);
         let coming: std::collections::HashSet<&str> =
             queue.queue.iter().map(PlayableItem::uri).collect();
         // The same order `offer_smart_song` takes them in.
@@ -370,7 +379,7 @@ impl App {
                 return rows;
             }
             rows.push(NextUp::Planned(Box::new(PlayableItem::Track(song.clone()))));
-            gap = SONGS_BETWEEN as usize;
+            gap = between;
         }
         rows.extend(own);
         rows

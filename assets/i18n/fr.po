@@ -267,6 +267,19 @@ msgstr "Lecture aléatoire"
 msgid "Smart shuffle"
 msgstr "Lecture aléatoire intelligente"
 
+#: src/ui/settings.rs
+msgid "New songs in smart shuffle"
+msgstr "Nouveaux titres en aléatoire intelligent"
+
+#: src/ui/settings.rs
+msgid "How often a song you do not have yet plays. With 3, every third song is new."
+msgstr "Fréquence des titres que vous n'avez pas encore. Avec 3, un titre sur trois est nouveau."
+
+#: src/ui/settings.rs
+msgctxt "smart shuffle"
+msgid "1 in "
+msgstr "1 sur "
+
 #: src/app/smart_shuffle.rs
 msgid "Smart shuffle is on. New songs will join the ones you play"
 msgstr "Lecture aléatoire intelligente activée. De nouveaux titres vont s'ajouter à votre écoute"

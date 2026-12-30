@@ -4430,6 +4430,40 @@ msgstr ""
 "sürücüsünü yükleyin veya sanal makine için GPU hızlandırmayı açın. Daha "
 "fazlasını okumak için {url} açılsın mı?"
 
+#: src/ui/fullscreen.rs
+msgid "Pin the clock"
+msgstr ""
+
+#: src/ui/fullscreen.rs
+msgid "Unpin the clock"
+msgstr ""
+
+#: src/ui/player_bar.rs src/ui/fullscreen.rs src/ui/collection.rs
+#: src/ui/new_releases.rs
+msgid "Smart shuffle"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "New songs in smart shuffle"
+msgstr ""
+
+#: src/ui/settings.rs
+msgid "How often a song you do not have yet plays. With 3, every third song is new."
+msgstr ""
+
+#: src/ui/settings.rs
+msgctxt "smart shuffle"
+msgid "1 in "
+msgstr ""
+
+#: src/app/smart_shuffle.rs
+msgid "Smart shuffle is on. New songs will join the ones you play"
+msgstr ""
+
+#: src/app/smart_shuffle.rs
+msgid "Couldn't find new songs. Trying again with the next song"
+msgstr ""
+
 #~ msgid "Go to anything"
 #~ msgstr "Herhangi bir yere git"
 

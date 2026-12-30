@@ -201,6 +201,8 @@ a sparkle. Every third song is one you do not have yet, shown in the queue,
 picked from the radio of the playing playlist, album or artist, or of the
 playing song in Liked Songs. Songs from the playlist or Liked Songs are left
 out, and songs you queued yourself play first. A third press turns Shuffle off.
+**New songs in smart shuffle**, in Settings, changes how often a new one plays,
+from every second song to every twentieth.
 The `S` key only switches Shuffle on and off.
 
 When you start a song from a sorted playlist or Liked Songs, it appears in

@@ -274,6 +274,9 @@ pub struct Settings {
     pub bitrate: u16,
     pub normalisation: bool,
     pub autoplay: bool,
+    /// Smart shuffle plays a new song once every this many songs. Read it
+    /// through [`Settings::smart_shuffle_every`], which keeps it in range.
+    pub smart_shuffle_every: u32,
     pub gapless: bool,
     /// The output local playback uses: the id of a device
     /// `fastframe_audio::output_devices` lists, or `None` for the system
@@ -520,6 +523,7 @@ impl Default for Settings {
             bitrate: 320,
             normalisation: false,
             autoplay: true,
+            smart_shuffle_every: 3,
             gapless: true,
             audio_device: None,
             local_files_folder: None,
@@ -623,6 +627,17 @@ fn default_buffer_ms() -> u32 {
 }
 
 impl Settings {
+    /// How often smart shuffle can be set to play a new song.
+    pub const SMART_SHUFFLE_EVERY: std::ops::RangeInclusive<u32> = 2..=20;
+
+    /// Smart shuffle plays a new song once every this many songs.
+    pub fn smart_shuffle_every(&self) -> u32 {
+        self.smart_shuffle_every.clamp(
+            *Self::SMART_SHUFFLE_EVERY.start(),
+            *Self::SMART_SHUFFLE_EVERY.end(),
+        )
+    }
+
     /// The local files folder, when one is set.
     pub fn local_files_folder(&self) -> Option<std::path::PathBuf> {
         self.local_files_folder
