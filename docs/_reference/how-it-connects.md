@@ -1021,6 +1021,11 @@ app is out of quota or rate limited, the same request goes to the collection
 service over the playback session, if one is signed in to the same account.
 This covers songs, albums, artists, podcasts and episodes, not playlists.
 
+A restored sign-in is checked by reading the account's profile. When the app
+is out of quota, Spotifast signs in as the account its stored playback grant
+names instead of waiting, and reads the name and picture over the playback
+session. Without a stored playback grant it waits for the quota to reset.
+
 ## Removing repeated songs and local files
 
 Removing a song from a playlist uses the Web API's `DELETE

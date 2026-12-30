@@ -901,6 +901,14 @@ pub enum Command {
         lease: CredentialLease,
         attempt: u64,
     },
+    /// The app's quota is spent, so Spotify would not say whose restored
+    /// grant this is.
+    WebUnverified {
+        source: ApiSource,
+        token: Box<crate::auth::StoredToken>,
+        lease: CredentialLease,
+        attempt: u64,
+    },
     WebVerificationFailed {
         source: ApiSource,
         lease: CredentialLease,
@@ -2295,6 +2303,8 @@ struct Worker {
     engine_restart_pending: bool,
     signed_in: bool,
     /// The plan, once the Web API has answered.
+    /// A sign-in without Web API quota left the profile to be read.
+    profile_due: bool,
     premium: Option<bool>,
     cancel_signin: Option<watch::Sender<bool>>,
     authorizing_source: Option<ApiSource>,
@@ -2447,6 +2457,7 @@ impl Worker {
             engine_restart_pending: false,
             signed_in: false,
             premium: None,
+            profile_due: false,
             cancel_signin: None,
             authorizing_source: None,
             pending_authorization: None,
@@ -3055,7 +3066,7 @@ impl Worker {
                         && self.authorizing_source == Some(source)
                         && self.authorization_attempt == attempt
                     {
-                        self.on_web_signed_in(source, *token);
+                        self.on_web_signed_in(source, *token, false);
                     } else if self.authorization_attempt == attempt {
                         self.finish_authorization(source);
                     }
@@ -3071,6 +3082,16 @@ impl Worker {
                         self.on_web_verified(source, *token, *user);
                     } else if self.authorization_attempt == attempt {
                         self.finish_authorization(source);
+                    }
+                }
+                Command::WebUnverified {
+                    source,
+                    token,
+                    lease,
+                    attempt,
+                } => {
+                    if lease.current() && self.authorization_attempt == attempt {
+                        self.on_web_unverified(source, *token);
                     }
                 }
                 Command::WebVerificationFailed {
@@ -3700,7 +3721,7 @@ impl Worker {
                         if !self.signed_in {
                             self.emit(Event::Auth(AuthStatus::Connecting));
                         }
-                        self.on_web_signed_in(source, token);
+                        self.on_web_signed_in(source, token, true);
                     } else {
                         // A shared grant cannot be renewed any more, and a
                         // personal app's is renewed by signing in with it, or
@@ -3750,7 +3771,15 @@ impl Worker {
         })
     }
 
-    fn on_web_signed_in(&mut self, source: ApiSource, token: crate::auth::StoredToken) {
+    /// Checks a grant with Spotify before it is used. One `restored` from an
+    /// earlier run may be used unchecked when the app is out of quota, as
+    /// the account it was checked for is known.
+    fn on_web_signed_in(
+        &mut self,
+        source: ApiSource,
+        token: crate::auth::StoredToken,
+        restored: bool,
+    ) {
         let lease = self.credentials.lease(web_slot(source));
         let tokens = WebTokens::new(
             self.http.clone(),
@@ -3788,6 +3817,14 @@ impl Worker {
                     Err(error) if error.status().is_some_and(|status| status < 500) => break error,
                     Err(error) => {
                         log::warn!("Spotify sign-in verification will retry: {error}");
+                        if restored && matches!(error, ApiError::QuotaExhausted) {
+                            let _ = commands.send(Command::WebUnverified {
+                                source,
+                                token: Box::new(token.clone()),
+                                lease: lease.clone(),
+                                attempt,
+                            });
+                        }
                         tokio::time::sleep(wait).await;
                         wait = (wait * 2).min(Duration::from_secs(60));
                         if !matches!(gateway.state(source), SessionState::Authorizing) {
@@ -3865,6 +3902,78 @@ impl Worker {
             }
         }
         self.emit(Event::Error(message));
+    }
+
+    /// Signs in with a restored grant Spotify has no quota left to check.
+    /// Playback on this computer was only ever approved for the account the
+    /// grants belong to, and its stored grant names that account. Without
+    /// one, the check goes on until the quota resets.
+    fn on_web_unverified(&mut self, source: ApiSource, token: crate::auth::StoredToken) {
+        let Some(account) = self
+            .playback_grant
+            .as_ref()
+            .and_then(|grant| grant.username.clone())
+            .filter(|account| !account.is_empty())
+        else {
+            return;
+        };
+        if !matches!(self.api.state(source), SessionState::Authorizing) {
+            return;
+        }
+        log::info!("Out of Web API quota; signing in as the account playback is stored for");
+        self.profile_due = !self.signed_in;
+        self.on_web_verified(
+            source,
+            token,
+            User {
+                id: account,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Reads the name, picture and plan that a sign-in without quota left
+    /// out, over the playback session.
+    fn complete_profile(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        if !std::mem::take(&mut self.profile_due) {
+            return;
+        }
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let session = self.session.subscribe();
+        let generation = *session.borrow();
+        tokio::spawn(async move {
+            let id = engine.session().username();
+            let read = session_reads::user_profile(engine.session(), &id);
+            let profile = tokio::time::timeout(SESSION_READ_TIMEOUT, read)
+                .await
+                .ok()
+                .flatten();
+            if *session.borrow() != generation {
+                return;
+            }
+            let (name, image_url) = profile
+                .map(|profile| (profile.name, profile.image_url))
+                .unwrap_or_default();
+            let user = User {
+                id,
+                display_name: name,
+                images: image_url
+                    .map(|url| crate::api::models::Image {
+                        url,
+                        ..Default::default()
+                    })
+                    .into_iter()
+                    .collect(),
+                product: engine.session().get_user_attribute("type"),
+                ..Default::default()
+            };
+            let _ = events.send(Event::Api(Box::new(ApiResponse::Me(Ok(user)))));
+            waker.wake();
+        });
     }
 
     fn on_web_verified(&mut self, source: ApiSource, token: crate::auth::StoredToken, user: User) {
@@ -4147,6 +4256,7 @@ impl Worker {
         self.pending_playback_grant = None;
         self.engine_busy = false;
         self.premium = None;
+        self.profile_due = false;
         self.resume = None;
         self.resume_verify = None;
         self.waiting_for_network = false;
@@ -4814,6 +4924,7 @@ impl Worker {
                     self.schedule_resume_check(1_500);
                 }
                 self.engine = Some(engine);
+                self.complete_profile();
                 self.start_rootlist();
                 self.reconnects.clear();
                 self.emit(Event::Playback(LocalPlayback::Ready { device_id }));
@@ -10674,6 +10785,34 @@ mod authorization_tests {
                 product: Some("premium".into()),
                 ..Default::default()
             },
+        );
+    }
+
+    /// With the app's quota spent, a restored sign-in opens the app as the
+    /// account whose playback is stored, and waits when there is none.
+    #[test]
+    fn a_restored_sign_in_without_quota_uses_the_stored_playback_account() {
+        let (runtime, mut worker, events) = worker("no-quota");
+        let _entered = runtime.enter();
+        let token = crate::auth::StoredToken {
+            client_id: "personal".into(),
+            ..Default::default()
+        };
+        worker
+            .api
+            .set_state(ApiSource::Personal, SessionState::Authorizing);
+        worker.on_web_unverified(ApiSource::Personal, token.clone());
+        assert!(!worker.signed_in, "nobody to sign in as");
+
+        worker.network_reachable = false;
+        worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
+        worker.on_web_unverified(ApiSource::Personal, token);
+        assert!(worker.signed_in && worker.profile_due);
+        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::Auth(AuthStatus::Connected { .. })))
         );
     }
 
