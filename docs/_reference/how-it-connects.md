@@ -1016,6 +1016,11 @@ it never automatically repeats a mutation. Requests have a 20-second deadline.
 Sign-out cancels work, stale session/page generations are ignored, and a new
 link or history navigation cannot be overwritten by an older response.
 
+When the Web API refuses a library change or a saved-state check because the
+app is out of quota or rate limited, the same request goes to the collection
+service over the playback session, if one is signed in to the same account.
+This covers songs, albums, artists, podcasts and episodes, not playlists.
+
 ## Removing repeated songs and local files
 
 Removing a song from a playlist uses the Web API's `DELETE

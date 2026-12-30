@@ -6256,6 +6256,69 @@ fn playback_session<'a>(
         })
 }
 
+/// How long the playback session may take over a library request the Web API
+/// turned down.
+const LIBRARY_SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Whether the Web API refused only because the app has asked too much. The
+/// playback session has no such quota, so it can take the request over.
+fn out_of_requests(error: &ApiError) -> bool {
+    matches!(error, ApiError::QuotaExhausted | ApiError::RateLimited)
+}
+
+/// Saves or removes what the Web API left undone through the playback
+/// session. The Web API's own `refusal` is reported when that fails too.
+async fn save_over_session(
+    api: &ApiGateway,
+    engine: Option<&Engine>,
+    uris: &[String],
+    saved: bool,
+    done: &mut usize,
+    refusal: ApiError,
+) -> ApiResult<()> {
+    let Ok(session) = playback_session(api, engine) else {
+        return Err(refusal);
+    };
+    let left = uris.get(*done..).unwrap_or_default();
+    let now = jiff::Timestamp::now().as_second();
+    let write = session_reads::set_saved(session, left, saved, now, done);
+    match tokio::time::timeout(LIBRARY_SESSION_TIMEOUT, write).await {
+        Ok(Ok(())) => {
+            log::info!("library change sent over the session: {refusal}");
+            Ok(())
+        }
+        Ok(Err(error)) => {
+            log::warn!("library change over the session failed: {error:#}");
+            Err(refusal)
+        }
+        Err(_) => {
+            log::warn!("library change over the session timed out");
+            Err(refusal)
+        }
+    }
+}
+
+/// Reads which items are saved through the playback session.
+async fn contains_over_session(
+    api: &ApiGateway,
+    engine: Option<&Engine>,
+    uris: &[String],
+    refusal: ApiError,
+) -> ApiResult<Vec<bool>> {
+    let Ok(session) = playback_session(api, engine) else {
+        return Err(refusal);
+    };
+    let read = session_reads::saved(session, uris);
+    match tokio::time::timeout(LIBRARY_SESSION_TIMEOUT, read).await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(error)) => {
+            log::warn!("saved state over the session failed: {error:#}");
+            Err(refusal)
+        }
+        Err(_) => Err(refusal),
+    }
+}
+
 async fn shared_made_for_you(api: &ApiGateway) -> ApiResult<Vec<Playlist>> {
     let client = api.client_for(Operation::PlaylistSearch).await?;
     let _background_permit = client.background_permit().await;
@@ -6821,6 +6884,12 @@ async fn handle(
             } else {
                 routed!(unsave(&uris, &mut done))
             };
+            let result = match result {
+                Err(error) if out_of_requests(&error) => {
+                    save_over_session(api, engine, &uris, saved, &mut done, error).await
+                }
+                result => result,
+            };
             ApiResponse::SavedChanged {
                 uris,
                 saved,
@@ -6828,10 +6897,15 @@ async fn handle(
                 result,
             }
         }
-        ApiRequest::Contains { uris } => ApiResponse::Contains {
-            result: routed!(contains(&uris)),
-            uris,
-        },
+        ApiRequest::Contains { uris } => {
+            let result = match routed!(contains(&uris)) {
+                Err(error) if out_of_requests(&error) => {
+                    contains_over_session(api, engine, &uris, error).await
+                }
+                result => result,
+            };
+            ApiResponse::Contains { uris, result }
+        }
         ApiRequest::Search { query, serial } => ApiResponse::Search {
             result: routed!(search(
                 &query,

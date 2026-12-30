@@ -104,6 +104,11 @@ pub fn contains_request(username: &str, uri: &str) -> anyhow::Result<Vec<u8>> {
 
 /// Spotify has returned both packed and unpacked protobuf bool fields.
 pub fn contains_response(bytes: &[u8]) -> anyhow::Result<bool> {
+    Ok(contains_answers(bytes, 1)?[0])
+}
+
+/// One answer for each of the `asked` items, in their order.
+pub fn contains_answers(bytes: &[u8], asked: usize) -> anyhow::Result<Vec<bool>> {
     let mut found = Vec::new();
     let mut input = CodedInputStream::from_bytes(bytes);
     while let Some(tag) = input.read_raw_tag_or_eof()? {
@@ -114,10 +119,10 @@ pub fn contains_response(bytes: &[u8]) -> anyhow::Result<bool> {
         }
     }
     ensure!(
-        found.len() == 1,
-        "Spotify did not confirm this prerelease's saved state"
+        found.len() == asked,
+        "Spotify did not confirm the saved state"
     );
-    Ok(found[0])
+    Ok(found)
 }
 
 /// One explicit user mutation. No pre-save is sent by opening or testing a page.

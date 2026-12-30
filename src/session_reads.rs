@@ -362,6 +362,105 @@ fn hidden_item(
     }
 }
 
+/// Items per library request, well under what Spotify's own apps send.
+const LIBRARY_ITEMS: usize = 50;
+
+/// The collection set that holds a kind of saved item. Playlists live in the
+/// rootlist instead.
+fn library_set(uri: &str) -> Option<&'static str> {
+    match crate::util::uri_kind(uri)? {
+        "track" | "album" => Some("collection"),
+        "artist" => Some("artist"),
+        "show" => Some("show"),
+        "episode" => Some("listenlater"),
+        _ => None,
+    }
+}
+
+/// Splits `uris`, in order, into runs that share a set and fit one request.
+fn library_runs(uris: &[String]) -> anyhow::Result<Vec<(&'static str, &[String])>> {
+    let mut runs = Vec::new();
+    for run in uris.chunk_by(|a, b| library_set(a) == library_set(b)) {
+        let set = library_set(&run[0])
+            .ok_or_else(|| anyhow::anyhow!("the collection does not hold {}", run[0]))?;
+        runs.extend(run.chunks(LIBRARY_ITEMS).map(|batch| (set, batch)));
+    }
+    Ok(runs)
+}
+
+/// Saves or removes songs, albums, artists, shows and episodes through the
+/// collection service of Spotify's apps, for when the Web API is out of
+/// quota. `done` counts the ones Spotify took, in order.
+pub async fn set_saved(
+    session: &Session,
+    uris: &[String],
+    saved: bool,
+    now: i64,
+    done: &mut usize,
+) -> anyhow::Result<()> {
+    for (set, batch) in library_runs(uris)? {
+        let items = batch
+            .iter()
+            .map(|uri| saved_item(uri, saved, now))
+            .collect();
+        session.spclient().write_collection(set, items).await?;
+        *done += batch.len();
+    }
+    Ok(())
+}
+
+fn saved_item(
+    uri: &str,
+    saved: bool,
+    now: i64,
+) -> librespot_protocol::collection2v2::CollectionItem {
+    librespot_protocol::collection2v2::CollectionItem {
+        uri: uri.to_owned(),
+        added_at: if saved { now } else { 0 },
+        is_removed: !saved,
+        ..Default::default()
+    }
+}
+
+/// Whether each item is in the library, in the order of `uris`.
+pub async fn saved(session: &Session, uris: &[String]) -> anyhow::Result<Vec<bool>> {
+    let mut found = Vec::with_capacity(uris.len());
+    for (set, batch) in library_runs(uris)? {
+        let body = saved_request(&session.username(), set, batch)?;
+        let bytes = session
+            .spclient()
+            .request(
+                &reqwest::Method::POST,
+                "/collection/v2/contains",
+                Some(collection_headers()),
+                Some(&body),
+            )
+            .await?;
+        found.extend(crate::prerelease::contains_answers(&bytes, batch.len())?);
+    }
+    Ok(found)
+}
+
+/// A membership question has the wire fields of a write: the account, the
+/// set and the items, here with nothing but their URIs.
+fn saved_request(username: &str, set: &str, uris: &[String]) -> anyhow::Result<Vec<u8>> {
+    use librespot_protocol::collection2v2::{CollectionItem, WriteRequest};
+    use protobuf::Message as _;
+    let request = WriteRequest {
+        username: username.to_owned(),
+        set: set.to_owned(),
+        items: uris
+            .iter()
+            .map(|uri| CollectionItem {
+                uri: uri.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    Ok(request.write_to_bytes()?)
+}
+
 fn collection_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     let value =
@@ -4863,5 +4962,61 @@ mod tests {
             assert!(request.contains("content-type: application/json\r\n"));
             assert!(request.ends_with(&settings.to_string()));
         }
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    fn uris(list: &[&str]) -> Vec<String> {
+        list.iter().map(|uri| uri.to_string()).collect()
+    }
+
+    #[test]
+    fn library_items_go_to_their_own_set_in_order() {
+        let mixed = uris(&[
+            "spotify:track:a",
+            "spotify:album:b",
+            "spotify:artist:c",
+            "spotify:show:d",
+            "spotify:episode:e",
+            "spotify:track:f",
+        ]);
+        let runs: Vec<_> = library_runs(&mixed)
+            .unwrap()
+            .into_iter()
+            .map(|(set, batch)| (set, batch.len()))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("collection", 2),
+                ("artist", 1),
+                ("show", 1),
+                ("listenlater", 1),
+                ("collection", 1)
+            ]
+        );
+        let many = vec!["spotify:track:a".to_string(); LIBRARY_ITEMS + 1];
+        assert_eq!(library_runs(&many).unwrap().len(), 2);
+        assert!(library_runs(&uris(&["spotify:playlist:p"])).is_err());
+    }
+
+    #[test]
+    fn a_saved_item_names_the_state_it_ends_in() {
+        let added = saved_item("spotify:track:a", true, 7);
+        assert_eq!((added.added_at, added.is_removed), (7, false));
+        let removed = saved_item("spotify:track:a", false, 7);
+        assert_eq!((removed.added_at, removed.is_removed), (0, true));
+    }
+
+    #[test]
+    fn a_membership_question_matches_the_known_album_request() {
+        let album = "spotify:album:4aawyAB9vmqN3uQ7FjRGTy";
+        assert_eq!(
+            saved_request("someone", "collection", &uris(&[album])).unwrap(),
+            crate::prerelease::contains_request("someone", album).unwrap()
+        );
     }
 }
