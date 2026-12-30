@@ -798,7 +798,7 @@ pub enum AutostartRequest {
 /// Spotifast's registration to start at login. The hidden start passes
 /// `--start-hidden`, which the command line takes.
 pub fn autostart() -> fastframe_autostart::Autostart {
-    fastframe_autostart::Autostart::new("spotifast", "Spotifast")
+    fastframe_autostart::Autostart::new("spotifast-custom", "Spotifast Custom")
 }
 
 pub enum Command {
@@ -964,6 +964,26 @@ pub enum Command {
         arguments: Vec<String>,
     },
     /// The words of a track, from LRCLIB.
+    /// Listening statistics, each part answered on its own.
+    /// With the listens kept here, when they are what is asked for.
+    Stats(crate::stats::Request, Arc<Vec<crate::listens::Listen>>),
+    SongStats {
+        uri: String,
+        user: String,
+        song: crate::stats::Song,
+    },
+    ImportListens {
+        selected: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<Vec<rfd::FileHandle>>> + Send>,
+        >,
+    },
+    ExportListens {
+        selected:
+            std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>,
+        rows: Arc<Vec<crate::listens::Listen>>,
+        csv: bool,
+    },
+
     Lyrics(Box<LyricsRequest>),
     /// The account's playlist tree, folders and all, from the session.
     Rootlist,
@@ -1021,6 +1041,19 @@ pub enum Command {
     /// Read the headers of library playlists the Web API listed blank
     /// through the streaming session.
     PlaylistHeaders(Vec<String>),
+    /// Find songs for smart shuffle: the radio of `seed`, without the songs
+    /// `playlist` already holds.
+    SmartShuffle {
+        seed: String,
+        playlist: Option<String>,
+        generation: u64,
+    },
+    /// Internal: smart shuffle's songs, for the session they were asked in.
+    SmartShuffleResolved {
+        session_generation: u64,
+        generation: u64,
+        result: Result<Vec<crate::api::models::Track>, String>,
+    },
     /// Resolve Spotify's radio seeded by `seed` through the streaming session.
     Radio {
         seed: String,
@@ -1199,6 +1232,15 @@ pub enum Event {
         result: Result<Option<crate::updates::Release>, String>,
     },
     /// Track lyrics, or `None` when unavailable.
+    Stats(Box<crate::stats::Answer>),
+    /// `None` when stats.fm doesn't know the song.
+    SongStats {
+        uri: String,
+        result: Result<Option<crate::stats::SongStats>, String>,
+    },
+    ListensRead(Result<Vec<crate::listens::Listen>, String>),
+    ListensExported(Result<(), String>),
+
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
@@ -1256,6 +1298,11 @@ pub enum Event {
     /// The header the streaming session read for a library playlist the
     /// Web API listed blank.
     PlaylistHeader(Box<crate::api::models::Playlist>),
+    /// New songs for smart shuffle, for the request `generation`.
+    SmartShuffle {
+        generation: u64,
+        result: Result<Vec<crate::api::models::Track>, String>,
+    },
     /// The songs of the radio seeded by `seed`, for the request `generation`.
     Radio {
         seed: String,
@@ -1572,7 +1619,39 @@ impl Backend {
         });
     }
 
+    /// Asks which play histories to import, on the UI thread like the others.
+    pub fn choose_listens(&self) {
+        if self.offline {
+            return;
+        }
+        let selected = rfd::AsyncFileDialog::new()
+            .set_title("Import a play history")
+            .add_filter("Play history", &["json", "csv", "zip"])
+            .pick_files();
+        self.send(Command::ImportListens {
+            selected: Box::pin(selected),
+        });
+    }
+
+    pub fn export_listens(&self, rows: Arc<Vec<crate::listens::Listen>>, csv: bool) {
+        if self.offline {
+            return;
+        }
+        let kind = if csv { "csv" } else { "json" };
+        let selected = rfd::AsyncFileDialog::new()
+            .set_title("Export the play history")
+            .set_file_name(format!("spotifast-listens.{kind}"))
+            .add_filter("Play history", &[kind])
+            .save_file();
+        self.send(Command::ExportListens {
+            selected: Box::pin(selected),
+            rows,
+            csv,
+        });
+    }
+
     /// Construct the folder dialog on the UI thread, like the cover's.
+
     pub fn choose_local_files_folder(&self) {
         if self.offline {
             return;
@@ -2176,6 +2255,8 @@ struct Worker {
     playlist_header_lookup: PlaylistHeaderLookup,
     /// Radios asked for before the streaming session was ready, by seed.
     radio_waiting: BTreeMap<String, u64>,
+    /// Smart shuffle's latest request, until the streaming session is ready.
+    smart_waiting: Option<(String, Option<String>, u64)>,
     prerelease_waiting: VecDeque<(String, u64)>,
     prerelease_in_flight: Option<u64>,
     /// True while a playback grant or engine connection is in flight, so a
@@ -2332,6 +2413,7 @@ impl Worker {
             episode_access_lookup: BTreeSet::new(),
             playlist_header_lookup: PlaylistHeaderLookup::default(),
             radio_waiting: BTreeMap::new(),
+            smart_waiting: None,
             prerelease_waiting: VecDeque::new(),
             prerelease_in_flight: None,
             engine_busy: false,
@@ -3093,6 +3175,64 @@ impl Worker {
                         waker.wake();
                     });
                 }
+                Command::Stats(request, rows) => self.fetch_stats(request, rows),
+                Command::SongStats { uri, user, song } => {
+                    let http = self.http.client();
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::spawn(async move {
+                        let result = match http {
+                            Ok(http) => crate::stats::fetch_song(&http, &user, &song).await,
+                            Err(error) => Err(error),
+                        };
+                        let _ = events.send(Event::SongStats { uri, result });
+                        waker.wake();
+                    });
+                }
+                Command::ImportListens { selected } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::spawn(async move {
+                        let Some(files) = selected.await else {
+                            return;
+                        };
+                        let paths: Vec<_> =
+                            files.iter().map(|file| file.path().to_owned()).collect();
+                        let result =
+                            tokio::task::spawn_blocking(move || crate::listens::read_files(&paths))
+                                .await
+                                .unwrap_or_else(|error| Err(error.to_string()));
+                        let _ = events.send(Event::ListensRead(result));
+                        waker.wake();
+                    });
+                }
+                Command::ExportListens {
+                    selected,
+                    rows,
+                    csv,
+                } => {
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    tokio::spawn(async move {
+                        let Some(file) = selected.await else {
+                            return;
+                        };
+                        let path = file.path().to_owned();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let text = if csv {
+                                crate::listens::to_csv(&rows)
+                            } else {
+                                crate::listens::to_json(&rows)?
+                            };
+                            std::fs::write(path, text).map_err(|error| error.to_string())
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                        let _ = events.send(Event::ListensExported(result));
+                        waker.wake();
+                    });
+                }
+
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
                 Command::Rootlist => self.fetch_rootlist(),
                 Command::RootlistFinished { generation, result } => {
@@ -3282,6 +3422,23 @@ impl Worker {
                         });
                     }
                     self.start_prerelease();
+                }
+                Command::SmartShuffle {
+                    seed,
+                    playlist,
+                    generation,
+                } => {
+                    self.smart_waiting = Some((seed, playlist, generation));
+                    self.find_smart_songs();
+                }
+                Command::SmartShuffleResolved {
+                    session_generation,
+                    generation,
+                    result,
+                } => {
+                    if self.signed_in && session_generation == *self.session.borrow() {
+                        self.emit(Event::SmartShuffle { generation, result });
+                    }
                 }
                 Command::Radio { seed, generation } => {
                     self.radio_waiting.insert(seed, generation);
@@ -3966,6 +4123,7 @@ impl Worker {
         self.episode_access_lookup.clear();
         self.playlist_header_lookup.clear_engine_work();
         self.radio_waiting.clear();
+        self.smart_waiting = None;
         self.prerelease_waiting.clear();
         self.prerelease_in_flight = None;
         self.carry_volume();
@@ -4630,6 +4788,7 @@ impl Worker {
                 self.start_episode_access_lookup();
                 self.start_playlist_header_lookup();
                 self.start_radio();
+                self.find_smart_songs();
                 self.start_prerelease();
                 self.store_soloist_settings();
             }
@@ -5096,6 +5255,36 @@ impl Worker {
         self.start_playlist_header_lookup();
     }
 
+    /// Asks the streaming session for smart shuffle's songs, once it is ready.
+    fn find_smart_songs(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            if self.smart_waiting.is_some() {
+                log::info!("smart shuffle: waiting for the playback session");
+            }
+            return;
+        };
+        let Some((seed, playlist, generation)) = self.smart_waiting.take() else {
+            return;
+        };
+        let Some(station) = crate::util::station_uri(&seed) else {
+            return;
+        };
+        let session_generation = *self.session.borrow();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let songs = session_reads::new_songs(engine.session(), &station, playlist.as_deref());
+            let result = match tokio::time::timeout(RADIO_TIMEOUT, songs).await {
+                Ok(songs) => songs.map_err(|error| format!("{error:#}")),
+                Err(_) => Err("Spotify took too long to answer".to_string()),
+            };
+            let _ = commands.send(Command::SmartShuffleResolved {
+                session_generation,
+                generation,
+                result,
+            });
+        });
+    }
+
     /// Resolves the waiting radios once the streaming session is ready; the
     /// Web API has no stations.
     fn start_radio(&mut self) {
@@ -5321,6 +5510,38 @@ impl Worker {
             self.emit(Event::AlbumType { uri, result });
         }
         self.start_album_type_lookup();
+    }
+
+    fn fetch_stats(&self, request: crate::stats::Request, rows: Arc<Vec<crate::listens::Listen>>) {
+        for part in request.source.parts().iter().copied() {
+            let http = self.http.client();
+            let events = self.events.clone();
+            let waker = self.waker.clone();
+            let request = request.clone();
+            let rows = rows.clone();
+            tokio::spawn(async move {
+                let result = match http {
+                    Ok(_) if request.source == crate::stats::Source::Local => {
+                        let request = request.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let now = jiff::ZonedDateTime::now();
+                            crate::listens::answer(&rows, &request, part, &now)
+                        })
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                    }
+                    Ok(http) => crate::stats::fetch(&http, &request, part).await,
+                    Err(error) => Err(error),
+                };
+                let answer = crate::stats::Answer {
+                    seq: request.seq,
+                    part,
+                    result,
+                };
+                let _ = events.send(Event::Stats(Box::new(answer)));
+                waker.wake();
+            });
+        }
     }
 
     fn fetch_lyrics(&self, request: LyricsRequest) {

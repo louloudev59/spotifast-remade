@@ -7,6 +7,7 @@ pub mod collection;
 pub(crate) mod devices;
 mod dialogs;
 pub(crate) mod friends;
+pub(crate) mod fullscreen;
 pub mod home;
 mod keys;
 pub mod library;
@@ -25,6 +26,8 @@ pub mod show;
 pub mod sidebar;
 pub mod skin_cards;
 mod soloist;
+pub mod stats;
+pub mod stats_share;
 pub mod topbar;
 mod update;
 pub mod widgets;
@@ -97,12 +100,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
-    player_bar::show(app, ui);
     if app.lyrics_fullscreen.is_some() {
-        lyrics::fullscreen(app, ui);
+        // The view has its own controls and takes the whole window.
+        fullscreen::show(app, ui);
     } else {
+        let whole = ui.max_rect();
+        let backdrop = lyrics::art_backdrop(app, ui, whole);
+        theme::set_backdrop(ctx, backdrop);
+        player_bar::show(app, ui);
         if app.settings.sidebar_visible {
             sidebar::show(app, ui);
+        } else {
+            sidebar::show_on_hover(app, ui);
         }
         if app.show_queue_panel {
             queue::side_panel(app, ui);
@@ -346,13 +355,13 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let tint = page_tint(app);
     egui::CentralPanel::default()
-        .frame(Frame::new().fill(palette.window))
+        .frame(Frame::new().fill(theme::glass(ui.ctx(), palette.window)))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             let page = app.page().clone();
             let overview = matches!(
                 page,
-                Page::Home | Page::Search | Page::Settings | Page::Queue
+                Page::Home | Page::Search | Page::Settings | Page::Queue | Page::Stats
             );
             // The wash belongs to the page's hero, so it scrolls away with
             // it. The page's offset is known once it has been laid out, so
@@ -367,6 +376,12 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // Countdown pages own their hero gradient. The generic artwork wash
             // otherwise leaves an unrelated color band behind the search bar.
             if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
+                // Over the cover the wash fades to nothing, not to a plain page.
+                let (top, bottom) = if theme::has_backdrop(ui.ctx()) {
+                    (top.gamma_multiply(0.4), Color32::TRANSPARENT)
+                } else {
+                    (top, bottom)
+                };
                 widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
@@ -422,6 +437,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                                 Page::Show(id) => show::show(app, ui, &id),
                                 Page::Radio(seed) => radio::radio(app, ui, &seed),
                                 Page::Queue => queue::page(app, ui),
+                                Page::Stats => stats::page(app, ui),
                                 Page::Settings => settings::show(app, ui),
                             }
                         });

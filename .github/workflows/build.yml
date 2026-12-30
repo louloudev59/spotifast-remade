@@ -1,0 +1,104 @@
+# A v* tag builds the three systems and publishes a GitHub release. Started by
+# hand, it only builds, and the files are attached to the run.
+name: Build
+on:
+  push:
+    tags:
+    - v*
+  workflow_dispatch: {}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+    - name: Build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libasound2-dev libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev cmake libclang-dev
+    - run: cargo build --release --locked
+    - name: Package
+      run: |
+        name=spotifast-remade-linux-x86_64
+        mkdir -p "dist/$name"
+        cp target/release/spotifast README.md LICENSE "dist/$name/"
+        cp packaging/applications/spotifast.desktop packaging/icons/spotifast.svg "dist/$name/"
+        cp -r LICENSES "dist/$name/"
+        tar -C dist -czf "dist/$name.tar.gz" "$name"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: linux
+        path: dist/*.tar.gz
+        if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup target add x86_64-pc-windows-msvc
+    - name: GLEW for MilkDrop
+      run: vcpkg install glew:x64-windows-static
+    - uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+    - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+    - name: Package
+      shell: pwsh
+      run: |
+        $name = "spotifast-remade-windows-x86_64"
+        New-Item -ItemType Directory -Force "dist\$name" | Out-Null
+        Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe, README.md, LICENSE "dist\$name"
+        Copy-Item -Recurse LICENSES "dist\$name"
+        Compress-Archive "dist\$name" "dist\$name.zip"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: windows
+        path: dist/*.zip
+        if-no-files-found: error
+  macos:
+    runs-on: macos-latest
+    steps:
+    - uses: actions/checkout@v7
+    - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+    - name: Build both architectures
+      run: |
+        cargo build --release --locked --target aarch64-apple-darwin
+        cargo build --release --locked --target x86_64-apple-darwin
+    - name: Package
+      run: |
+        mkdir -p universal dist
+        lipo -create -output universal/spotifast target/aarch64-apple-darwin/release/spotifast target/x86_64-apple-darwin/release/spotifast
+        version=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f 2)
+        bash packaging/macos/bundle.sh universal/spotifast universal/Spotifast.app "$version"
+        ditto -c -k --keepParent universal/Spotifast.app dist/spotifast-remade-macos-universal.zip
+    - uses: actions/upload-artifact@v7
+      with:
+        name: macos
+        path: dist/*.zip
+        if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs:
+    - linux
+    - windows
+    - macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/download-artifact@v8
+      with:
+        path: dist
+        merge-multiple: true
+    - name: Publish the downloads
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: |
+        cd dist
+        sha256sum spotifast-remade-* > checksums.txt
+        gh release create "$GITHUB_REF_NAME" --title "Spotifast Remade $GITHUB_REF_NAME" --generate-notes spotifast-remade-* checksums.txt

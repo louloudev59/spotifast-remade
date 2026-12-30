@@ -47,6 +47,7 @@ pub(crate) fn end_tint_session(ctx: &egui::Context) {
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
+    let fill = theme::glass(ui.ctx(), fill);
     egui::Panel::bottom("player-bar")
         .exact_size(theme::PLAYER_BAR_HEIGHT)
         .resizable(false)
@@ -830,6 +831,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     };
     let hidden = ui.opacity() == 0.0;
 
+    let smart = shuffle && app.smart_shuffle_on();
     let shuffle_color = if shuffle { palette.accent } else { dim };
     let id = transport_id(ui, "shuffle");
     let shuffle_button = theme::icon_button_in_cell(
@@ -845,8 +847,18 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
             palette.text
         },
         hidden,
-        &gettext(app.locale, "Shuffle"),
+        // Like Repeat, the tooltip names what a click does next.
+        &if !shuffle {
+            gettext(app.locale, "Shuffle")
+        } else if smart {
+            gettext(app.locale, "Shuffle off")
+        } else {
+            gettext(app.locale, "Smart shuffle")
+        },
     );
+    if smart {
+        theme::smart_shuffle_mark(ui, shuffle_button.rect.center(), 17.0, shuffle_color);
+    }
     shuffle_button.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::CheckBox,
@@ -856,7 +868,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         )
     });
     if shuffle_button.clicked() {
-        app.actions.push(Action::ToggleShuffle);
+        app.actions.push(Action::CycleShuffle);
     }
 
     let id = transport_id(ui, "previous");

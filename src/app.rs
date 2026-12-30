@@ -925,6 +925,9 @@ pub struct App {
     pub home: HomeData,
     /// Local play history. See [`crate::history`].
     pub plays: crate::history::History,
+    /// Every listen, for the statistics page.
+    pub listens: crate::listens::Listens,
+    listen_tracker: crate::listens::Tracker,
     /// Writes settings, session and history off the UI thread.
     files: fastframe_file::Writer,
     /// Current track timing used to decide when a play counts.
@@ -1043,6 +1046,11 @@ pub struct App {
     lyrics_fullscreen_restoring: Option<bool>,
     lyrics_restore_maximized: bool,
     pub lyrics_backdrop: crate::images::LyricsBackdrop,
+    pub stats: crate::stats::State,
+    /// The picture of the statistics being shared.
+    pub stats_card: Option<crate::ui::stats_share::Card>,
+    /// L hides the words in full screen, leaving the cover in the middle.
+    pub fullscreen_lyrics_hidden: bool,
     pub softened_covers: crate::images::SoftenedCovers,
     /// The track the lyrics below are for.
     pub lyrics_uri: Option<String>,
@@ -1182,6 +1190,8 @@ pub struct App {
     pub local_files: Option<(std::path::PathBuf, std::sync::Arc<LocalFiles>)>,
     /// Requested shuffle mode, applied to every context until changed.
     shuffle_wanted: bool,
+    /// New songs mixed into the shuffled ones.
+    smart_shuffle: smart_shuffle::SmartShuffle,
     /// The repeat mode saved by the last run, which the first local load
     /// starts with: the engine starts at off.
     repeat_wanted: RepeatMode,
@@ -1356,7 +1366,7 @@ const RECENTS_PAGE: u32 = 50;
 /// Who the desktop's media controls belong to. Links to Spotify, as
 /// `spotify:` URIs or web addresses, are what they may ask Spotifast to open.
 fn media_app() -> fastframe_now_playing::App {
-    let mut app = fastframe_now_playing::App::new("spotifast", "Spotifast");
+    let mut app = fastframe_now_playing::App::new("spotifast-custom", "Spotifast Custom");
     app.uri_schemes = vec!["spotify".into(), "https".into(), "http".into()];
     app
 }
@@ -1521,8 +1531,8 @@ fn tray_icon_colour(choice: crate::settings::TrayIcon) -> fastframe_tray::IconCo
 fn tray_config() -> fastframe_tray::Config {
     use fastframe_tray::MenuItem;
     fastframe_tray::Config {
-        id: "spotifast",
-        title: "Spotifast".into(),
+        id: "spotifast-custom",
+        title: "Spotifast Custom".into(),
         icon: util::app_icon_rgba,
         template_icon: Some(util::tray_template_rgba),
         themed_icon: true,
@@ -1566,6 +1576,9 @@ impl App {
         // settings beside it until migration binds that password in the store.
         settings.proxy_password_legacy |= dirs.proxy_secret_file().try_exists().unwrap_or(true);
         let plays = crate::history::History::load(&dirs.history_file());
+        let listens = crate::listens::Listens::open(dirs.listens_dir());
+        let mut stats = crate::stats::State::default();
+        stats.turn_to(settings.stats_source);
         let tap = crate::vis::AudioTap::new();
         let eq = crate::eq::shared();
         if let Ok(mut shared) = eq.lock() {
@@ -1803,6 +1816,8 @@ impl App {
             liked_recheck_at: None,
             home: HomeData::default(),
             plays,
+            listens,
+            listen_tracker: Default::default(),
             files: fastframe_file::Writer::new(),
             listening: None,
             recents: crate::model::CursorList::default(),
@@ -1872,6 +1887,9 @@ impl App {
             lyrics_fullscreen_restoring: None,
             lyrics_restore_maximized: false,
             lyrics_backdrop: Default::default(),
+            stats,
+            stats_card: None,
+            fullscreen_lyrics_hidden: false,
             softened_covers: Default::default(),
             lyrics_uri: None,
             lyrics_retries: 0,
@@ -1942,6 +1960,7 @@ impl App {
             played_row: None,
             local_files: None,
             shuffle_wanted: session.shuffle_on,
+            smart_shuffle: smart_shuffle::SmartShuffle::restored(session.smart_shuffle),
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
             unavailable_at: Vec::new(),
@@ -2060,6 +2079,9 @@ impl App {
         ctx.add_image_loader(std::sync::Arc::new(self.backend.art().scaler()));
         // The covers the last window's egui held are gone with it.
         self.backend.art().forget_textures();
+        // So are these blurred ones, which are made again when shown.
+        self.softened_covers = Default::default();
+        self.lyrics_backdrop = Default::default();
         ctx.set_theme(self.theme_preference());
         self.applied_dark = None;
         self.forget_skin_textures();
@@ -3808,6 +3830,36 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
+                Event::Stats(answer) => self.stats.receive(*answer),
+                Event::SongStats { uri, result } => {
+                    if let Some((asked, song)) = &mut self.stats.song
+                        && *asked == uri
+                    {
+                        *song = match result {
+                            Ok(found) => Loadable::Loaded(found),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
+                Event::ListensRead(Ok(rows)) => {
+                    let added = self.listens.import(rows);
+                    self.listens.save(&self.files, true);
+                    self.stats.outdate();
+                    let text = crate::ui::stats::imported(self.locale, added);
+                    self.toast(text);
+                }
+                Event::ListensRead(Err(error)) | Event::ListensExported(Err(error)) => {
+                    self.toast_error(error);
+                }
+                Event::ListensExported(Ok(())) => {
+                    let text = crate::ui::stats::say(
+                        self.locale,
+                        "History exported",
+                        "Historique exporté",
+                    );
+                    self.toast(text);
+                }
+
                 Event::Lyrics { uri, result } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
@@ -3889,6 +3941,9 @@ impl App {
                     generation,
                     result,
                 } => self.receive_radio(&seed, generation, result),
+                Event::SmartShuffle { generation, result } => {
+                    self.receive_smart_songs(generation, result);
+                }
                 Event::Prerelease {
                     uri,
                     generation,
@@ -4629,7 +4684,7 @@ impl App {
                     self.refresh_queue(true);
                 }
             }
-            Page::Settings => {}
+            Page::Settings | Page::Stats => {}
         }
     }
 
@@ -5365,11 +5420,13 @@ impl App {
             self.backend.api(ApiRequest::Track { id: id.clone() });
         }
         self.request_contains(vec![now.uri.clone()]);
+        self.smart_shuffle_song_started(&now.uri);
         if let Some(url) = now.art_small.or(now.art_url) {
             self.tint_for(Some(&url));
         }
         if matches!(self.page(), Page::Queue)
             || self.show_queue_panel
+            || self.lyrics_fullscreen.is_some()
             || (self.settings.winamp_window && self.settings.playlist_open)
         {
             self.refresh_queue(true);
@@ -5663,7 +5720,10 @@ impl App {
                 self.refresh_devices();
             }
             let playlist_open = self.settings.winamp_window && self.settings.playlist_open;
-            if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
+            if (self.show_queue_panel
+                || matches!(self.page(), Page::Queue)
+                || playlist_open
+                || self.lyrics_fullscreen.is_some())
                 && !self.queue.is_loading()
                 && self
                     .queue_fetched_at
@@ -5690,6 +5750,7 @@ impl App {
                     );
                 }
             }
+            self.smart_shuffle_tick(ctx);
             if let Some(due) = self.queue_recheck_at {
                 if Instant::now() >= due {
                     self.queue_recheck_at = None;
@@ -6791,7 +6852,7 @@ impl App {
                 MenuCommand::ToggleMute => (Action::ToggleMute, false),
                 MenuCommand::CheckForUpdates => (Action::CheckForUpdates, false),
                 MenuCommand::OpenRepo => (
-                    Action::OpenUrl("https://github.com/crmne/spotifast".into()),
+                    Action::OpenUrl("https://github.com/louloudev59/spotifast-remade".into()),
                     false,
                 ),
                 MenuCommand::Home => (Action::Open(Page::Home), true),
@@ -7575,7 +7636,7 @@ impl App {
                     self.load_new_release_page(false);
                 }
             }
-            Page::Search => {}
+            Page::Search | Page::Stats => {}
             Page::LikedSongs => {
                 self.ensure_liked_songs();
                 // An artist's page may have left a sorted list half loaded.
@@ -8628,6 +8689,7 @@ impl App {
                 }
                 self.radio_pages.remove(seed);
             }
+            Page::Stats => self.change_stats(crate::stats::Change::Refresh),
             Page::Queue => self.queue = Loadable::NotLoaded,
             _ => {}
         }
@@ -11251,6 +11313,7 @@ impl App {
                             self.set_saved_state(uri, flag);
                         }
                     }
+                    self.offer_smart_song(false);
                 }
             }
             ApiResponse::SearchStarted {
@@ -13951,6 +14014,10 @@ impl App {
         if let Some((_, shuffle_first)) = &mut self.liked_play_wait {
             *shuffle_first = false;
         }
+        // Asking for the shuffle already on keeps its new songs.
+        if !shuffle || !self.shuffle_wanted {
+            self.stop_smart_shuffle();
+        }
         self.shuffle_wanted = shuffle;
         self.shuffle_set_at = Some(Instant::now());
         self.session_dirty = true;
@@ -15748,6 +15815,7 @@ impl App {
                     | Action::VolumeBy(_)
                     | Action::ToggleMute
                     | Action::ToggleShuffle
+                    | Action::CycleShuffle
                     | Action::CycleRepeat
                     | Action::SetShuffle(_)
                     | Action::SetRepeat(_)
@@ -16139,6 +16207,7 @@ impl App {
                     .map_or(self.shuffle_wanted, |now| now.shuffle);
                 self.set_shuffle(!shuffle);
             }
+            Action::CycleShuffle => self.cycle_shuffle(),
             Action::SetShuffle(shuffle) => self.set_shuffle(shuffle),
             Action::CycleRepeat => {
                 let mode = self.now_playing().map(|now| now.repeat).unwrap_or_default();
@@ -16769,6 +16838,14 @@ impl App {
                     self.refresh_queue(true);
                 }
             }
+            Action::Stats(change) => self.change_stats(change),
+            Action::ToggleFullscreenClockPin => {
+                self.settings.fullscreen_clock_pinned = !self.settings.fullscreen_clock_pinned;
+                self.mark_settings_dirty();
+            }
+            Action::ToggleFullscreenLyrics => {
+                self.fullscreen_lyrics_hidden = !self.fullscreen_lyrics_hidden;
+            }
             Action::ToggleLyricsPanel => {
                 self.leave_lyrics_fullscreen(ctx);
                 self.show_lyrics_panel = !self.show_lyrics_panel;
@@ -16817,6 +16894,9 @@ impl App {
                     self.lyrics_following = true;
                     self.lyrics_line_shown = None;
                     self.request_lyrics();
+                    // The view shows the next song.
+                    self.refresh_queue(false);
+                    crate::ui::fullscreen::entered(ctx);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else if !fullscreen {
                     self.leave_lyrics_fullscreen(ctx);
@@ -17439,6 +17519,11 @@ impl App {
                 }
             }
             Action::OpenSkinsFolder => self.open_folder(self.dirs.skins_dir()),
+            Action::ImportListens => self.backend.choose_listens(),
+            Action::ExportListens { csv } => {
+                let rows = self.listens.ready_rows();
+                self.backend.export_listens(rows, csv);
+            }
             Action::ChooseLocalFilesFolder => self.backend.choose_local_files_folder(),
             Action::ForgetLocalFilesFolder => self.set_local_files_folder(None),
             Action::OpenLocalFilesFolder => {
@@ -17624,6 +17709,146 @@ impl App {
             ));
         } else {
             self.toast_error(error);
+        }
+    }
+
+    fn change_stats(&mut self, change: crate::stats::Change) {
+        use crate::stats::{Change, Source};
+        let clear = match change {
+            Change::Tab(tab) => {
+                self.stats.tab = tab;
+                return;
+            }
+            Change::KeepListens(keep) => {
+                self.settings.keep_listens = keep;
+                self.settings_dirty = true;
+                return;
+            }
+            Change::KeepPodcasts(keep) => {
+                self.settings.keep_podcast_listens = keep;
+                self.settings_dirty = true;
+                return;
+            }
+            Change::Period(period) => {
+                self.stats.period = period;
+                true
+            }
+            Change::Rank(rank) => {
+                self.stats.rank = rank;
+                true
+            }
+            Change::Source(source) => {
+                self.stats.turn_to(source);
+                self.settings.stats_source = source;
+                self.settings_dirty = true;
+                true
+            }
+            Change::Refresh => false,
+        };
+        let request = self.stats.ask(&self.settings.statsfm_user, clear);
+        let rows = match self.stats.source {
+            Source::Local => self.listens.ready_rows(),
+            Source::StatsFm | Source::World => Default::default(),
+        };
+        self.backend.send(Command::Stats(request, rows));
+        self.stats.song = None;
+    }
+
+    /// Has the statistics page show the song now playing.
+    pub fn ask_song_stats(&mut self) {
+        use crate::stats::{Source, State};
+        let Some(now) = self.now_playing().filter(|now| !now.is_episode) else {
+            self.stats.song = None;
+            return;
+        };
+        let State { song, source, .. } = &mut self.stats;
+        if song.as_ref().is_some_and(|(uri, _)| *uri == now.uri) {
+            return;
+        }
+        if *source == Source::Local {
+            let rows = self.listens.ready_rows();
+            let heard = crate::listens::song(&rows, &now.uri, &jiff::ZonedDateTime::now());
+            *song = Some((now.uri, Loadable::Loaded(Some(heard))));
+            return;
+        }
+        let Some(id) = now.id.filter(|id| id.len() == 22) else {
+            *song = None;
+            return;
+        };
+        *song = Some((now.uri.clone(), Loadable::Loading));
+        self.backend.send(Command::SongStats {
+            uri: now.uri,
+            user: self.settings.statsfm_user.clone(),
+            song: crate::stats::Song {
+                id,
+                name: now.title,
+                artist: now
+                    .artists
+                    .first()
+                    .map(|artist| artist.name.clone())
+                    .unwrap_or_default(),
+            },
+        });
+    }
+
+    /// Writes down what is heard, as it is heard.
+    fn keep_listens(&mut self) {
+        let now = self.now_playing_live().filter(|now| !now.resuming);
+        let kept = self.settings.keep_listens
+            && now
+                .as_ref()
+                .is_none_or(|now| !now.is_episode || self.settings.keep_podcast_listens);
+        if !kept {
+            self.listen_tracker.forget();
+            return;
+        }
+        let sequence = self.local.track_sequence;
+        let seen = now.map(|now| crate::listens::Seen {
+            playing: now.playing && !now.loading,
+            position_ms: u64::from(now.position_ms),
+            sequence: now.local.then_some(sequence),
+            song: crate::listens::Listen {
+                artist_name: now
+                    .artists
+                    .first()
+                    .map_or_else(|| now.subtitle.clone(), |artist| artist.name.clone()),
+                artist_uri: now
+                    .artists
+                    .first()
+                    .and_then(|artist| artist.id.as_deref())
+                    .map(|id| format!("spotify:artist:{id}"))
+                    .unwrap_or_default(),
+                album_uri: now
+                    .album_id
+                    .as_deref()
+                    .map(|id| format!("spotify:album:{id}"))
+                    .unwrap_or_default(),
+                album_art: now
+                    .art_url
+                    .or(now.art_small)
+                    .filter(|url| url.starts_with("https://")),
+                track_uri: now.uri,
+                track_name: now.title,
+                album_name: now.album_name,
+                duration_ms: u64::from(now.duration_ms),
+                ..Default::default()
+            },
+        });
+        let wall = jiff::Timestamp::now().as_millisecond();
+        let rows = self.listen_tracker.see(seen, Instant::now(), wall);
+        self.put_listens(rows);
+    }
+
+    fn put_listens(&mut self, rows: Vec<crate::listens::Listen>) {
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows {
+            self.listens.put(row);
+        }
+        self.listens.save(&self.files, false);
+        if self.stats.source == crate::stats::Source::Local {
+            self.stats.outdate();
         }
     }
 
@@ -18083,6 +18308,10 @@ impl App {
                 Event::Suspending(ack) | Event::EndingSession(ack) => {
                     self.save_state();
                     self.plays.save(&self.files, &self.dirs.history_file());
+                    let wall = jiff::Timestamp::now().as_millisecond();
+                    let open = self.listen_tracker.so_far(Instant::now(), wall);
+                    self.put_listens(open.into_iter().collect());
+                    self.listens.save(&self.files, true);
                     // The system may stop for good after this: the writes
                     // reach the disk before it is told to go ahead, within
                     // the time the system is held for.
@@ -18261,6 +18490,7 @@ impl App {
     ///
     /// Paused time and seeking do not count. Each track is recorded once.
     fn note_listening(&mut self) {
+        self.keep_listens();
         let Some(now) = self.now_playing_live() else {
             self.listening = None;
             return;
@@ -18610,6 +18840,7 @@ impl App {
                     .map(|queue| queue.queue.iter().take(30).cloned().collect())
                     .unwrap_or_default(),
                 shuffle_on: self.shuffle_wanted,
+                smart_shuffle: self.smart_shuffle_on(),
                 repeat: self.local_repeat().api_name().into(),
                 sorts: self
                     .table_sorts
@@ -18655,6 +18886,10 @@ impl App {
             self.settings_dirty = true;
         }
         self.save_state();
+        let wall = jiff::Timestamp::now().as_millisecond();
+        let last = self.listen_tracker.finish(Instant::now(), wall);
+        self.put_listens(last.into_iter().collect());
+        self.listens.save(&self.files, true);
         self.flush_files();
         self.backend.shutdown();
     }
@@ -19558,6 +19793,8 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
 }
 
 mod radio;
+mod smart_shuffle;
+pub use smart_shuffle::NextUp;
 
 /// A list read before the playback session is up may come from a personal
 /// app, which cannot see Spotify's own playlists. The ones shown keep their
@@ -29301,6 +29538,194 @@ mod tests {
     }
 
     /// Changing shuffle rechecks the queue to reflect the new playback order.
+    /// Plays `id` from `context` on this computer.
+    fn play_for_smart_shuffle(app: &mut App, context: &str, id: &str) {
+        app.assumed_context = Some(AssumedContext {
+            uri: context.into(),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: format!("spotify:track:{id}"),
+            ..Default::default()
+        });
+        app.local.track_sequence += 1;
+        app.local.playback = Playback::Playing;
+        app.on_now_playing_changed();
+    }
+
+    fn smart_song(id: &str) -> Track {
+        radio_song(id, "Someone")
+    }
+
+    fn smart_app() -> App {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "test".into(),
+        };
+        app.backend.set_offline(true);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "a");
+        app
+    }
+
+    fn answer_smart(app: &mut App, ids: &[&str]) {
+        let generation = app.smart_shuffle.generation();
+        app.receive_smart_songs(
+            generation,
+            Ok(ids.iter().map(|id| smart_song(id)).collect()),
+        );
+    }
+
+    /// Next up as shown, with planned songs marked by a plus.
+    fn next_up(app: &App) -> Vec<String> {
+        let queue = &app.queue.get().expect("a queue").queue;
+        let id = |uri: &str| uri.trim_start_matches("spotify:track:").to_string();
+        app.next_up_rows(app.queued_rows_len(), queue.len())
+            .iter()
+            .map(|row| match row {
+                NextUp::Queued(at) => id(queue[*at].uri()),
+                NextUp::Planned(item) => format!("+{}", id(item.uri())),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_queue_shows_every_third_song_as_a_new_one() {
+        let mut app = smart_app();
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &["b", "c", "d", "e", "f"]
+                .map(|id| ["spotify:track:", id].concat())
+                .each_ref()
+                .map(String::as_str),
+        );
+        for id in ["new1", "new2", "new3"] {
+            app.saved.insert(format!("spotify:track:{id}"), false);
+        }
+        app.cycle_shuffle();
+        assert_eq!(next_up(&app), ["b", "c", "d", "e", "f"], "plain shuffle");
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1", "new2", "new3"]);
+        assert_eq!(
+            next_up(&app),
+            ["b", "+new1", "c", "d", "+new2", "e", "f", "+new3"]
+        );
+        // The plan holds once the first new song is really queued, and played.
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        assert_eq!(next_up(&app), ["c", "d", "+new2", "e", "f", "+new3"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "new1");
+        assert_eq!(next_up(&app), ["c", "d", "+new2", "e", "f", "+new3"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn smart_shuffle_mixes_in_songs_that_are_not_liked() {
+        let mut app = smart_app();
+        app.saved.insert("spotify:track:liked".into(), true);
+        app.saved.insert("spotify:track:new1".into(), false);
+        app.saved.insert("spotify:track:new2".into(), false);
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        assert!(app.smart_shuffle_on());
+        answer_smart(&mut app, &["liked", "new1", "new2"]);
+        assert!(app.manual_queue.is_empty());
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "new1");
+        assert!(app.manual_queue.is_empty());
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "c");
+        assert!(app.manual_queue.is_empty());
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "d");
+        assert_eq!(app.manual_queue, ["spotify:track:new2"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn smart_shuffle_tries_another_radio_when_every_song_is_liked() {
+        let mut app = smart_app();
+        app.saved.insert("spotify:track:liked".into(), true);
+        app.saved.insert("spotify:track:new1".into(), false);
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        let first = app.smart_shuffle.generation();
+        answer_smart(&mut app, &["liked"]);
+        assert_ne!(
+            app.smart_shuffle.generation(),
+            first,
+            "another radio is asked for"
+        );
+        answer_smart(&mut app, &["new1"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn smart_shuffle_does_not_wait_forever_for_the_liked_state() {
+        let mut app = smart_app();
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b", "spotify:track:c"]);
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1"]);
+        assert_eq!(
+            next_up(&app),
+            ["b", "c"],
+            "its liked state is not known yet"
+        );
+        app.smart_shuffle.expire_wait();
+        app.smart_shuffle_tick(&egui::Context::default());
+        assert_eq!(next_up(&app), ["b", "+new1", "c"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn smart_shuffle_leaves_hand_queued_songs_first() {
+        let mut app = smart_app();
+        app.saved.insert("spotify:track:new1".into(), false);
+        app.manual_queue = vec!["spotify:track:mine".into()];
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:mine"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "mine");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn turning_smart_shuffle_off_takes_its_song_back() {
+        let mut app = smart_app();
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b", "spotify:track:c"]);
+        app.saved.insert("spotify:track:new1".into(), false);
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1"]);
+        play_for_smart_shuffle(&mut app, "spotify:playlist:one", "b");
+        assert_eq!(app.manual_queue, ["spotify:track:new1"]);
+        app.cycle_shuffle();
+        assert!(!app.shuffle_wanted && !app.smart_shuffle_on());
+        assert!(app.manual_queue.is_empty());
+        assert_eq!(queue_uris(&app).1, ["spotify:track:c"]);
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn smart_shuffle_ignores_songs_found_for_another_playlist() {
+        let mut app = smart_app();
+        app.saved.insert("spotify:track:old".into(), false);
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        let earlier = app.smart_shuffle.generation();
+        play_for_smart_shuffle(&mut app, "spotify:playlist:two", "x");
+        app.receive_smart_songs(earlier, Ok(vec![smart_song("old")]));
+        assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
     #[test]
     fn changing_shuffle_schedules_a_queue_recheck() {
         let mut app = headless_app();
@@ -44589,7 +45014,23 @@ mod tests {
                 data: None,
             })],
         );
+        assert!(
+            app.playing_context_shuffle(),
+            "the second state is smart shuffle"
+        );
+        assert!(app.smart_shuffle_on());
+        draw_player_bar(
+            &ctx,
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node: *shuffle_id,
+                action: AccessibleAction::Click,
+                data: None,
+            })],
+        );
         assert!(!app.playing_context_shuffle());
+        assert!(!app.smart_shuffle_on());
 
         let disabled = draw_player_bar(&ctx, &mut app, Vec::new());
         let shuffle_node = &disabled
@@ -46120,6 +46561,8 @@ mod tests {
         app.open(Page::Playlist("pl0".into()));
 
         click_collection_action(&ctx, &mut app, other_collection, egui::pos2(87.0, 28.0));
+        assert!(app.playing_context_shuffle() && app.smart_shuffle_on());
+        click_collection_action(&ctx, &mut app, other_collection, egui::pos2(87.0, 28.0));
         assert!(!app.playing_context_shuffle());
         assert_eq!(
             app.playing_context_uri().as_deref(),
@@ -46555,6 +46998,19 @@ mod tests {
             assert_eq!(play.uris.len(), MAX_PLAYED_URIS);
             assert!(play.offset_position.unwrap() < MAX_PLAYED_URIS as u32);
         }
+        app.backend.shutdown();
+    }
+
+    /// Kept, it named a texture the new window never had, and the backdrop
+    /// stayed missing until the next song.
+    #[test]
+    fn a_new_window_makes_its_own_backdrop() {
+        let mut app = headless_app();
+        let old = egui::Context::default();
+        app.lyrics_backdrop.hold(&old, "https://i.scdn.co/image/a");
+        assert!(app.lyrics_backdrop.is_held());
+        app.attach(&egui::Context::default());
+        assert!(!app.lyrics_backdrop.is_held());
         app.backend.shutdown();
     }
 
@@ -48778,7 +49234,7 @@ mod tests {
             .unwrap();
         let call = |uri: &str| {
             client.call_method(
-                Some("org.mpris.MediaPlayer2.spotifast"),
+                Some("org.mpris.MediaPlayer2.spotifast-custom"),
                 "/org/mpris/MediaPlayer2",
                 Some("org.mpris.MediaPlayer2.Player"),
                 "OpenUri",
@@ -48805,7 +49261,7 @@ mod tests {
         assert!(matches!(app.actions.as_slice(), [Action::OpenLink(_)]));
         let schemes: Vec<String> = zbus::blocking::Proxy::new(
             &client,
-            "org.mpris.MediaPlayer2.spotifast",
+            "org.mpris.MediaPlayer2.spotifast-custom",
             "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2",
         )

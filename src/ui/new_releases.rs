@@ -126,7 +126,8 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             });
         }
         let shuffle = app.playing_context_shuffle();
-        if theme::icon_button(
+        let smart = app.smart_shuffle_on();
+        let shuffle_button = theme::icon_button(
             ui,
             Icon::Shuffle,
             26.0,
@@ -140,15 +141,23 @@ pub fn page(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 palette.text
             },
-            &if shuffle {
+            &if !shuffle {
+                gettext(locale, "Shuffle")
+            } else if smart {
                 gettext(locale, "Shuffle off")
             } else {
-                gettext(locale, "Shuffle")
+                gettext(locale, "Smart shuffle")
             },
-        )
-        .clicked()
-        {
-            app.actions.push(Action::SetShuffle(!shuffle));
+        );
+        if smart {
+            theme::smart_shuffle_mark(ui, shuffle_button.rect.center(), 26.0, palette.accent);
+        }
+        if shuffle_button.clicked() {
+            app.actions.push(if shuffle && !smart {
+                Action::CycleShuffle
+            } else {
+                Action::SetShuffle(!shuffle)
+            });
         }
         theme::text(
             ui,

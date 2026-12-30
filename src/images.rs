@@ -895,7 +895,10 @@ fn art_buckets(decoded: &image::DynamicImage) -> Option<Vec<(u64, [u8; 3])>> {
 }
 
 /// Blur applied to the full-window lyrics backdrop.
-const LYRICS_BLUR: f32 = 9.0;
+const LYRICS_BLUR: f32 = 4.5;
+
+/// Seconds one song's backdrop takes to fade into the next.
+const BACKDROP_FADE: f32 = 1.0;
 
 /// Blur applied to a library thumbnail standing in for a cover.
 ///
@@ -914,6 +917,8 @@ pub struct LyricsBackdrop {
     retry_at: Option<Instant>,
     pending: Option<std::sync::mpsc::Receiver<Result<Option<egui::ColorImage>, String>>>,
     texture: Option<egui::TextureHandle>,
+    /// The backdrop `texture` replaces, and when it began to, in egui's time.
+    previous: Option<(egui::TextureHandle, f64)>,
     /// Whether `texture` has no see-through pixel.
     opaque: bool,
 }
@@ -922,6 +927,19 @@ pub struct LyricsBackdrop {
 const BACKDROP_RETRY: Duration = Duration::from_secs(3);
 
 impl LyricsBackdrop {
+    #[cfg(test)]
+    pub fn hold(&mut self, ctx: &egui::Context, uri: &str) {
+        self.uri = Some(uri.to_owned());
+        self.requested = true;
+        let image = egui::ColorImage::filled([1, 1], egui::Color32::BLACK);
+        self.texture = Some(ctx.load_texture("test", image, Default::default()));
+    }
+
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.texture.is_some() || self.uri.is_some()
+    }
+
     /// The blurred backdrop for `uri`.
     ///
     /// The artwork is fetched here, from the disk cache or the network,
@@ -940,6 +958,7 @@ impl LyricsBackdrop {
             *self = Self {
                 uri: uri.map(str::to_owned),
                 texture: self.texture.take().filter(|_| uri.is_some()),
+                previous: self.previous.take(),
                 opaque: self.opaque,
                 ..Default::default()
             };
@@ -973,9 +992,13 @@ impl LyricsBackdrop {
                     self.opaque = image
                         .as_ref()
                         .is_some_and(|image| image.pixels().iter().all(|pixel| pixel.a() == 255));
+                    let old = self.texture.take();
                     self.texture = image.map(|image| {
                         ctx.load_texture("lyrics-backdrop", image, egui::TextureOptions::LINEAR)
                     });
+                    self.previous = old
+                        .filter(|_| self.texture.is_some())
+                        .map(|old| (old, ctx.input(|input| input.time)));
                     self.pending = None;
                 }
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -988,6 +1011,21 @@ impl LyricsBackdrop {
             }
         }
         self.texture.as_ref()
+    }
+
+    /// The backdrop being replaced and how much of the new one shows over it,
+    /// from 0 to 1, while one song's art fades into the next.
+    pub fn fading(&mut self, ctx: &egui::Context) -> Option<(egui::TextureHandle, f32)> {
+        let (previous, since) = self.previous.as_ref()?;
+        let time = crate::motion::seconds(ctx, BACKDROP_FADE);
+        let passed = (ctx.input(|input| input.time) - since) as f32;
+        if passed >= time {
+            self.previous = None;
+            return None;
+        }
+        ctx.request_repaint();
+        let shown = (passed.max(0.0) / time * std::f32::consts::FRAC_PI_2).sin();
+        Some((previous.clone(), shown))
     }
 
     /// Whether the backdrop last handed out fills its whole picture. A

@@ -196,6 +196,13 @@ songs after those already queued. See [The Queue's Rules](/queue/).
 The **Shuffle** button beside **Play** selects the playback order without
 starting the playlist. Select Shuffle first, then press **Play**.
 
+Press it again, there or in the player bar, for **Smart shuffle**, marked with
+a sparkle. Every third song is one you do not have yet, shown in the queue,
+picked from the radio of the playing playlist, album or artist, or of the
+playing song in Liked Songs. Songs from the playlist or Liked Songs are left
+out, and songs you queued yourself play first. A third press turns Shuffle off.
+The `S` key only switches Shuffle on and off.
+
 When you start a song from a sorted playlist or Liked Songs, it appears in
 the player bar straight away while playback connects. Sorting changes the
 order you hear without rearranging the playlist saved on Spotify.

@@ -327,6 +327,16 @@ pub struct Settings {
     pub visualizer_fps: u32,
     /// Last local volume, 0..=65535.
     pub volume: u16,
+    /// The stats.fm profile the statistics page reads.
+    pub statsfm_user: String,
+    /// Where the statistics page reads.
+    pub stats_source: crate::stats::Source,
+    /// Write down what is heard here, for the statistics page.
+    pub keep_listens: bool,
+    /// Podcasts too.
+    pub keep_podcast_listens: bool,
+    /// Whether the music full screen always shows the clock.
+    pub fullscreen_clock_pinned: bool,
     /// Whether the library sidebar is visible.
     pub sidebar_visible: bool,
     /// The playing album's art docked large at the sidebar's bottom.
@@ -528,7 +538,15 @@ impl Default for Settings {
             player_bar_vis_click: true,
             visualizer_fps: crate::milkdrop::DEFAULT_FPS,
             volume: (u16::MAX as u32 * 70 / 100) as u16,
-            sidebar_visible: true,
+            statsfm_user: String::new(),
+            // Works without a stats.fm profile.
+            stats_source: crate::stats::Source::Local,
+            keep_listens: true,
+            keep_podcast_listens: false,
+            fullscreen_clock_pinned: false,
+            // Unpinned: it comes in when the pointer reaches the left edge.
+            // The tests written for a sidebar in place keep one.
+            sidebar_visible: cfg!(test),
             art_expanded: false,
             sidebar_compact: false,
             sidebar_grid: false,
@@ -548,8 +566,9 @@ impl Default for Settings {
             tray_icon: TrayIcon::Colour,
             mac_notch_widget: false,
             mac_show_in_dock: true,
-            check_for_updates: true,
-            update_automatically: true,
+            // An official release would replace this personal build.
+            check_for_updates: false,
+            update_automatically: false,
             newest_run: None,
             pinned_contexts: Vec::new(),
             liked_songs_pinned: true,
@@ -1901,6 +1920,9 @@ pub struct SessionState {
     pub rootlist: Option<CachedRootlist>,
     /// Shuffle mode saved across contexts and restarts.
     pub shuffle_on: bool,
+    /// Whether shuffle also mixes in new songs. Sessions saved before it
+    /// existed read as off.
+    pub smart_shuffle: bool,
     /// Local repeat mode ("off", "context" or "track") saved across
     /// restarts. Sessions saved before it existed read as off.
     pub repeat: String,

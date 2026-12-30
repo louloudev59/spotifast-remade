@@ -1204,6 +1204,42 @@ pub async fn station(session: &Session, station: &str) -> anyhow::Result<Vec<Tra
     ))
 }
 
+/// The songs of the station that the playlist does not hold, read from the
+/// whole list however little of it the app has loaded.
+pub async fn new_songs(
+    session: &Session,
+    station_uri: &str,
+    playlist: Option<&str>,
+) -> anyhow::Result<Vec<Track>> {
+    let Some(id) = playlist else {
+        return station(session, station_uri).await;
+    };
+    let (songs, held) = tokio::join!(station(session, station_uri), playlist_uris(session, id));
+    let songs = songs?;
+    Ok(match held {
+        Ok((_, held)) => songs_outside(songs, &held),
+        // The app still leaves out the rows it has loaded.
+        Err(error) => {
+            log::warn!("smart shuffle could not read playlist {id}: {error:#}");
+            songs
+        }
+    })
+}
+
+fn songs_outside(songs: Vec<Track>, held: &[String]) -> Vec<Track> {
+    let held: std::collections::HashSet<&str> = held.iter().map(String::as_str).collect();
+    songs
+        .into_iter()
+        .filter(|song| {
+            !held.contains(song.uri.as_str())
+                && song
+                    .linked_from
+                    .as_ref()
+                    .is_none_or(|linked| !held.contains(linked.uri.as_str()))
+        })
+        .collect()
+}
+
 /// The station's songs, with its song seed first, or an error when Spotify
 /// resolved no songs at all.
 fn station_uris(
@@ -4371,6 +4407,25 @@ mod tests {
     /// Spotify's own song radio is as long as the station, its seed
     /// counted, while the songs the station returns leave the seed out. The
     /// seed put in front takes the last song's place, so 50 stay 50.
+    #[test]
+    fn smart_shuffle_songs_leave_out_what_the_playlist_holds() {
+        let song = |uri: &str| Track {
+            uri: uri.into(),
+            ..Track::default()
+        };
+        let mut relinked = song("spotify:track:c2");
+        relinked.linked_from = Some(crate::api::models::LinkedTrack {
+            id: None,
+            uri: "spotify:track:c".into(),
+        });
+        let found = songs_outside(
+            vec![song("spotify:track:a"), song("spotify:track:b"), relinked],
+            &["spotify:track:a".into(), "spotify:track:c".into()],
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uri, "spotify:track:b");
+    }
+
     #[test]
     fn a_song_radio_keeps_the_length_of_spotifys_station() {
         let station = format!("spotify:station:track:{STATION_SEED_ID}");

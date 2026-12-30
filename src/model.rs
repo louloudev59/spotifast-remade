@@ -137,6 +137,8 @@ pub enum Page {
     /// seed's URI.
     Radio(String),
     Queue,
+    /// Listening statistics, from stats.fm.
+    Stats,
     Settings,
 }
 
@@ -159,6 +161,7 @@ impl Page {
             Page::Show(id) => format!("show:{id}"),
             Page::Radio(seed) => format!("radio:{seed}"),
             Page::Queue => "queue".into(),
+            Page::Stats => "stats".into(),
             Page::Settings => "settings".into(),
         }
     }
@@ -175,6 +178,7 @@ impl Page {
             "podcasts" => Page::Podcasts,
             "episodes" => Page::Episodes,
             "queue" => Page::Queue,
+            "stats" => Page::Stats,
             "settings" => Page::Settings,
             other => {
                 let (kind, id) = other.split_once(':')?;
@@ -1318,6 +1322,17 @@ pub enum LyricsPosition {
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
+    /// Change what the statistics page shows, or read it again.
+    Stats(crate::stats::Change),
+    /// Add a play history from files to the listens kept here.
+    ImportListens,
+    ExportListens {
+        csv: bool,
+    },
+    /// Hide the words in the music full screen, or bring them back.
+    ToggleFullscreenLyrics,
+    /// Keep the clock on the music full screen, or let it hide again.
+    ToggleFullscreenClockPin,
     Open(Page),
     /// Opens the radio of a song shown in a list, after caching the row's
     /// song so the page has its name and cover (#644).
@@ -1381,6 +1396,8 @@ pub enum Action {
     VolumeBy(i8),
     ToggleMute,
     ToggleShuffle,
+    /// Off, shuffle, smart shuffle, and off again.
+    CycleShuffle,
     CycleRepeat,
     SetShuffle(bool),
     SetRepeat(crate::player::RepeatMode),

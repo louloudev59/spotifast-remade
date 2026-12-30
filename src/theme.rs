@@ -291,6 +291,32 @@ pub fn titlebar_inset(ctx: &egui::Context) -> f32 {
     }
 }
 
+/// Whether the playing cover is painted behind the whole window this frame.
+fn backdrop_id() -> egui::Id {
+    egui::Id::unique("spotifast-art-backdrop")
+}
+
+/// Says whether the cover is behind the window, for [`glass`].
+pub fn set_backdrop(ctx: &egui::Context, shown: bool) {
+    ctx.data_mut(|data| data.insert_temp(backdrop_id(), shown));
+}
+
+/// Whether the playing cover is behind the window.
+pub fn has_backdrop(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(backdrop_id()))
+        .unwrap_or(false)
+}
+
+/// A panel's fill: `color` as it is, or mostly see-through while the playing
+/// cover is behind the window. It keeps enough of itself for text to read.
+pub fn glass(ctx: &egui::Context, color: Color32) -> Color32 {
+    if !has_backdrop(ctx) {
+        return color;
+    }
+    let light = u32::from(color.r()) + u32::from(color.g()) + u32::from(color.b()) > 384;
+    color.gamma_multiply(if light { 0.82 } else { 0.68 })
+}
+
 pub fn regular(size: f32) -> egui::FontId {
     fastframe_fonts::Weight::Regular.font_id(size)
 }
@@ -747,6 +773,15 @@ pub fn icon_button_in_cell(
         button.show_in_cell(ui, id, cell)
     });
     name_icon_button(ui, response, tooltip)
+}
+
+/// The sparkle beside a shuffle icon of `size` that also mixes in new songs.
+pub fn smart_shuffle_mark(ui: &egui::Ui, center: egui::Pos2, size: f32, color: Color32) {
+    let side = (size * 0.55).max(9.0);
+    let at = center + egui::vec2(size * 0.62, -size * 0.5);
+    Icon::Sparkles
+        .image(color, side)
+        .paint_at(ui, Rect::from_center_size(at, Vec2::splat(side)));
 }
 
 /// Builds an icon button and hands it to `show`.

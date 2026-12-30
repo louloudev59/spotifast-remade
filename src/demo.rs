@@ -5954,7 +5954,7 @@ mod tests {
     /// nothing else that happens there touches it.
     #[cfg(feature = "milkdrop")]
     #[test]
-    fn only_a_click_on_nothing_switches_the_lyrics_backdrop() {
+    fn full_screen_leaves_on_a_double_click_on_nothing_only() {
         use egui::PointerButton::Primary;
         let (ctx, mut app) = accessible_app("lyrics-backdrop-click");
         app.backend.set_offline(true);
@@ -5963,12 +5963,11 @@ mod tests {
         app.lyrics_fullscreen = Some(false);
         app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
         app.lyrics_following = false;
-        let empty = egui::pos2(20.0, 400.0);
+        // Clear of the volume bar, which sits on the left.
+        let empty = egui::pos2(620.0, 780.0);
         for _ in 0..3 {
             frame(&ctx, &mut app);
         }
-        assert!(!app.milkdrop_behind_lyrics(), "the art by default");
-
         // Far enough apart in time that no two make a double click.
         let run = |ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>| {
             let time = ctx.input(|input| input.time) + 2.0;
@@ -5986,61 +5985,21 @@ mod tests {
         };
         run(&ctx, &mut app, vec![egui::Event::PointerMoved(empty)]);
         run(&ctx, &mut app, pointer_click(empty, Primary));
-        assert!(app.milkdrop_behind_lyrics(), "a click turns it on");
-        assert!(app.settings.lyrics_milkdrop, "remembered as V is");
         run(&ctx, &mut app, Vec::new());
-        run(&ctx, &mut app, pointer_click(empty, Primary));
-        assert!(!app.milkdrop_behind_lyrics(), "and off");
-        run(&ctx, &mut app, Vec::new());
+        assert!(app.lyrics_fullscreen.is_some(), "one click does nothing");
+        assert!(!app.milkdrop_behind_lyrics(), "V is MilkDrop's switch");
 
-        // A drag is no click.
-        let press = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let far = egui::pos2(160.0, 400.0);
-        run(&ctx, &mut app, vec![press(empty, true)]);
-        run(&ctx, &mut app, vec![egui::Event::PointerMoved(far)]);
-        run(&ctx, &mut app, vec![press(far, false)]);
-        assert!(!app.milkdrop_behind_lyrics(), "dragged, not clicked");
-
-        // A synced line still seeks and a plain one does nothing; neither
-        // reaches the backdrop.
+        // A line keeps its own clicks, two of them included.
         let line = lyric_at(&ctx, &mut app, "Streetlights blinking down the river road");
         run(&ctx, &mut app, vec![egui::Event::PointerMoved(line)]);
-        run(&ctx, &mut app, pointer_click(line, Primary));
-        assert!(!app.milkdrop_behind_lyrics(), "a timed line");
-        if let Loadable::Loaded(Some(lyrics)) = &mut app.lyrics {
-            lyrics.synced = false;
-        }
-        app.lyrics_following = false;
-        run(&ctx, &mut app, Vec::new());
-        let line = lyric_at(&ctx, &mut app, "Streetlights blinking down the river road");
-        run(&ctx, &mut app, vec![egui::Event::PointerMoved(line)]);
-        run(&ctx, &mut app, pointer_click(line, Primary));
-        assert!(!app.milkdrop_behind_lyrics(), "an untimed line");
+        frame_clicks_close_together(&ctx, &mut app, line);
+        assert!(app.lyrics_fullscreen.is_some(), "a line is not nothing");
 
-        // A double click is two clicks, back where it started, and leaves
-        // nothing: full screen has no double click of its own.
         run(&ctx, &mut app, vec![egui::Event::PointerMoved(empty)]);
         frame_clicks_close_together(&ctx, &mut app, empty);
-        assert!(app.lyrics_fullscreen.is_some());
-        assert!(!app.milkdrop_behind_lyrics(), "off, on, off");
-
-        // The bar's button is a control: it leaves and comes back, and the
-        // backdrop stays out of it.
-        let button = egui::pos2(1280.0 - 16.0 - 15.0, 800.0 - 45.0);
-        run(&ctx, &mut app, vec![egui::Event::PointerMoved(button)]);
-        run(&ctx, &mut app, pointer_click(button, Primary));
-        assert!(app.lyrics_fullscreen.is_none(), "the button leaves");
-        assert!(!app.settings.lyrics_milkdrop);
         run(&ctx, &mut app, Vec::new());
-        run(&ctx, &mut app, Vec::new());
-        run(&ctx, &mut app, pointer_click(button, Primary));
-        assert!(app.lyrics_fullscreen.is_some(), "and enters");
-        assert!(!app.settings.lyrics_milkdrop);
+        assert!(app.lyrics_fullscreen.is_none(), "a double click leaves");
+        app.backend.shutdown();
     }
 
     #[cfg(feature = "milkdrop")]
@@ -10033,7 +9992,7 @@ mod tests {
         let find = |shapes: &[egui::epaint::ClippedShape], wanted: &str| {
             shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == wanted => {
-                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    Some(shape.shape.visual_bounding_rect())
                 }
                 _ => None,
             })
@@ -10064,9 +10023,12 @@ mod tests {
             let detail = find(&shapes, "No timed lyrics for this track.");
             if words {
                 let lyric = lyric.expect("the words are drawn");
-                // Right of a cover that starts well in from the left edge.
-                assert!(lyric.left() > 600.0, "beside the cover: {lyric:?}");
-                assert!(lyric.left() < 1000.0, "the group is centred: {lyric:?}");
+                // In the right half, kept to its right edge.
+                assert!(lyric.left() > 800.0, "beside the cover: {lyric:?}");
+                assert!(
+                    (lyric.right() - 1550.0).abs() < 12.0,
+                    "right aligned: {lyric:?}"
+                );
             } else {
                 assert!(lyric.is_none());
                 let detail = detail.expect("why there are no words");
@@ -10154,8 +10116,7 @@ mod tests {
         app.lyrics_fullscreen = Some(false);
         app.lyrics = Loadable::Loaded(Some(sample_lyrics()));
         app.lyrics_following = false;
-        // Light differs from the dark palette this view is always drawn in.
-        let accent = crate::theme::Palette::light().accent;
+        // The view is drawn the same whatever the theme.
         ctx.set_theme(egui::Theme::Light);
         let mut sizes = Vec::new();
         let mut sung = None;
@@ -10196,7 +10157,7 @@ mod tests {
         }
         app.backend.shutdown();
         assert_eq!(sizes[0], sizes[1], "highlighting must not rewrap a line");
-        assert_eq!(sung, Some(accent), "the sung line takes the theme's accent");
+        assert_eq!(sung, Some(egui::Color32::WHITE), "the sung line is white");
     }
 
     #[test]

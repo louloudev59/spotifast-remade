@@ -1,10 +1,10 @@
 //! The words of the playing track, in a side panel that follows the song.
 
-use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, pos2, vec2};
+use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, pos2, vec2};
 
-use crate::app::{App, NowPlaying};
+use crate::app::App;
 use crate::i18n::{gettext, pgettext};
-use crate::model::{Action, Loadable, LyricsPosition, Page};
+use crate::model::{Action, Loadable, LyricsPosition};
 use crate::theme::{self, Icon};
 
 use super::widgets;
@@ -297,6 +297,8 @@ fn repaint_while_filling(
 /// word, `bright` once it has.
 #[derive(Clone, Copy)]
 struct Filling {
+    /// The edge the rows of a wrapped line keep to.
+    align: Align,
     quiet: Color32,
     bright: Color32,
 }
@@ -320,6 +322,7 @@ fn sung_galley(
         return None;
     }
     let mut job = egui::text::LayoutJob::default();
+    job.halign = colours.align;
     job.wrap.max_width = wrap_width;
     job.wrap.break_anywhere = false;
     let reduced = crate::motion::reduced(painter.ctx());
@@ -374,7 +377,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(palette.panel)
+                .fill(theme::glass(ui.ctx(), palette.panel))
                 .inner_margin(Margin::symmetric(12, 12)),
         );
     let response = panel.show(ui, |ui| {
@@ -592,6 +595,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     Filling {
                         quiet,
                         bright: color,
+                        align: Align::Min,
                     },
                 );
                 let response = if let Some(galley) = sung {
@@ -664,352 +668,6 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         app.lyrics_following = false;
     }
     app.lyrics_line_shown = Some(position);
-}
-
-pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
-    egui::CentralPanel::default()
-        .frame(Frame::new().fill(theme::Palette::dark().window))
-        .show(ui, |ui| {
-            let rect = ui.max_rect();
-            background(app, ui, rect);
-            // The empty space is the backdrop's switch, as the player bar's
-            // is its visualizer's. Everything drawn after this takes its own
-            // clicks, and a drag is no click.
-            #[cfg(feature = "milkdrop")]
-            if ui
-                .interact(rect, ui.scope_id().with("lyrics-backdrop"), Sense::click())
-                .clicked()
-            {
-                app.actions.push(Action::ToggleLyricsMilkdrop);
-            }
-            let top = theme::titlebar_inset(ui.ctx()) + 24.0;
-            if app.now_playing().is_some() && rect.width() >= COVER_BESIDE_MIN_WIDTH {
-                with_cover(app, ui, rect, top);
-                return;
-            }
-            let width = fullscreen_content_width(rect.width());
-            let region = Rect::from_min_max(
-                pos2(rect.center().x - width / 2.0, rect.top() + top),
-                pos2(rect.center().x + width / 2.0, rect.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(region));
-            fullscreen_header(app, &mut content);
-            content.add_space(20.0);
-            track_heading(app, &mut content);
-            content.add_space(16.0);
-            fullscreen_contents(app, &mut content);
-        });
-}
-
-/// The widest the lyrics get beside the cover, so lines stay easy to read.
-const LYRICS_BESIDE_WIDTH: f32 = 640.0;
-
-/// The narrowest window that shows the cover beside the lyrics; narrower
-/// ones keep a single column with a small cover in the heading.
-const COVER_BESIDE_MIN_WIDTH: f32 = 900.0;
-
-/// Full screen with the cover large: beside the lyrics when there are
-/// words to follow, and alone in the middle when there are none, a calm
-/// view of what is playing.
-fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
-    let outer = Rect::from_min_max(
-        pos2(rect.left() + 48.0, rect.top() + top),
-        pos2(rect.right() - 48.0, rect.bottom() - 40.0),
-    );
-    let mut header = ui.new_child(UiBuilder::new().max_rect(outer));
-    fullscreen_header(app, &mut header);
-    let below = Rect::from_min_max(
-        pos2(outer.left(), header.min_rect().bottom() + 24.0),
-        outer.max,
-    );
-    // The cover moves aside only for words to read. While they load it
-    // stays in the middle, so a song that turns out to have none never
-    // moves at all.
-    let words = matches!(&app.lyrics, Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental);
-    // The queue docks right while its flag is on, in both arrangements.
-    // Without it the room below is untouched, preserving the stock layout.
-    let gap = 64.0;
-    let queue_width = if app.show_queue_panel {
-        // Shared with the side panel's persisted width; the column's drag
-        // strip below writes the same field.
-        app.settings.queue_width.clamp(
-            super::queue::FULLSCREEN_COLUMN_MIN,
-            super::queue::FULLSCREEN_COLUMN_MAX,
-        )
-    } else {
-        0.0
-    };
-    let queue_gap = if app.show_queue_panel { gap } else { 0.0 };
-    let lyrics_end = below.right() - queue_width - queue_gap;
-    if app.show_queue_panel {
-        let queue_rect = Rect::from_min_max(
-            pos2(below.right() - queue_width, below.top()),
-            pos2(below.right(), below.bottom()),
-        );
-        let mut queue_ui = ui.new_child(UiBuilder::new().max_rect(queue_rect));
-        super::queue::fullscreen_column(app, &mut queue_ui);
-    }
-    if words {
-        if app.show_queue_panel {
-            // The cover docks left; the lyrics take the middle that remains.
-            let room = lyrics_end - below.left();
-            let side = (room * 0.42).min(below.height() - 90.0).clamp(160.0, 520.0);
-            let column = Rect::from_min_size(
-                pos2(below.left(), below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
-            );
-            big_cover(app, ui, column, Align::Min);
-            let lyrics_avail = lyrics_end - column.right() - gap;
-            let lyrics_width = lyrics_avail.clamp(80.0, LYRICS_BESIDE_WIDTH);
-            // Centre the block between the cover and the queue when there is
-            // room to spare; it hugs the cover on narrow windows.
-            let lyrics_x = column.right() + gap + (lyrics_avail - lyrics_width).max(0.0) / 2.0;
-            let lyrics = Rect::from_min_max(
-                pos2(lyrics_x, below.top()),
-                pos2(lyrics_x + lyrics_width, below.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
-            fullscreen_contents(app, &mut content);
-        } else {
-            // The cover and the lyrics are one group, centred in the window.
-            let side = (below.width() * 0.38)
-                .min(below.height() - 90.0)
-                .clamp(200.0, 520.0);
-            let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
-            let left = below.center().x - (side + gap + lyrics_width) / 2.0;
-            let column = Rect::from_min_size(
-                pos2(left, below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
-            );
-            big_cover(app, ui, column, Align::Min);
-            let lyrics = Rect::from_min_max(
-                pos2(column.right() + gap, below.top()),
-                pos2(column.right() + gap + lyrics_width, below.bottom()),
-            );
-            let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
-            fullscreen_contents(app, &mut content);
-        }
-    } else {
-        let span = Rect::from_min_max(
-            pos2(below.left(), below.top()),
-            pos2(lyrics_end, below.bottom()),
-        );
-        // Without the queue the span is the whole room, matching the stock
-        // centred cover exactly.
-        let min_side = if app.show_queue_panel { 160.0 } else { 200.0 };
-        let side = (span.height() - 140.0)
-            .min(span.width() * 0.5)
-            .clamp(min_side, 560.0);
-        let column = Rect::from_center_size(span.center(), vec2(side, side + 90.0));
-        big_cover(app, ui, column, Align::Center);
-        // Why there are no words, quietly, under the song, or that they
-        // are still being fetched.
-        let (heading, detail) = match &app.lyrics {
-            Loadable::Loaded(Some(_)) => (
-                gettext(app.locale, "Instrumental"),
-                gettext(app.locale, "No timed lyrics for this track."),
-            ),
-            Loadable::Loaded(None) => (
-                gettext(app.locale, "No lyrics"),
-                gettext(app.locale, "No lyrics found for this track."),
-            ),
-            Loadable::Failed(error) => (
-                gettext(
-                    app.locale,
-                    // Translators: Keep {error} unchanged. It is the original failure detail.
-                    "Couldn't fetch the lyrics: {error}",
-                )
-                .replace("{error}", error)
-                .into(),
-                Default::default(),
-            ),
-            Loadable::NotLoaded | Loadable::Loading => {
-                (gettext(app.locale, "Loading…"), Default::default())
-            }
-        };
-        let heading = ui.painter().text(
-            pos2(column.center().x, column.bottom() + 8.0),
-            egui::Align2::CENTER_TOP,
-            heading,
-            theme::semibold(13.0),
-            Color32::from_gray(200),
-        );
-        if matches!(app.lyrics, Loadable::Failed(_)) {
-            let retry = Rect::from_center_size(
-                pos2(column.center().x, heading.bottom() + 24.0),
-                vec2(column.width(), 32.0),
-            );
-            let mut retry_ui = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(retry)
-                    .layout(Layout::top_down(Align::Center)),
-            );
-            let label = gettext(app.locale, "Try again");
-            if theme::pill_button(&mut retry_ui, &theme::Palette::dark(), &label, false).clicked() {
-                app.actions.push(Action::RetryLyrics);
-            }
-            return;
-        }
-        ui.painter().text(
-            pos2(column.center().x, heading.bottom() + 4.0),
-            egui::Align2::CENTER_TOP,
-            detail,
-            theme::regular(13.0),
-            Color32::from_gray(170),
-        );
-    }
-}
-
-/// The playing song's cover filling the top of `column`, with its title and
-/// artists beneath, aligned to its left edge or centred.
-fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
-    let Some(now) = app.now_playing() else {
-        return;
-    };
-    let side = column.width();
-    let cover = Rect::from_min_size(column.min, vec2(side, side));
-    let radius = 10.0;
-    ui.painter().add(
-        egui::epaint::Shadow {
-            offset: [0, 18],
-            blur: 48,
-            spread: 0,
-            color: Color32::from_black_alpha(140),
-        }
-        .as_shape(cover, radius),
-    );
-    widgets::playing_cover(
-        ui,
-        &theme::Palette::dark(),
-        app.backend.art(),
-        "fullscreen-lyrics",
-        now.art_url.as_deref().or(now.art_small.as_deref()),
-        cover,
-        radius,
-    );
-    let art = now.art_url.is_some() || now.art_small.is_some();
-    cover_opens_immersive(app, ui, cover, art);
-    let words = Rect::from_min_max(pos2(column.left(), cover.bottom() + 18.0), column.max);
-    let mut text = ui.new_child(
-        UiBuilder::new()
-            .max_rect(words)
-            .layout(Layout::top_down(align)),
-    );
-    text.spacing_mut().item_spacing.y = 4.0;
-    text.set_clip_rect(words.intersect(ui.clip_rect()));
-    clickable_track_text(
-        app,
-        &mut text,
-        &now,
-        theme::regular(14.0),
-        Color32::from_gray(225),
-        align,
-    );
-}
-
-/// The playing song's title and artists under the cover, clickable as on
-/// the player bar: the title opens the album (or the show, for a podcast),
-/// an artist opens their page. The labels keep the sizes and colours the
-/// view already had; the hover underline is the only sign they are links.
-fn clickable_track_text(
-    app: &mut App,
-    ui: &mut egui::Ui,
-    now: &NowPlaying,
-    subtitle_font: egui::FontId,
-    subtitle_color: Color32,
-    align: Align,
-) {
-    // A title with nowhere to go reads as plain text: only a real
-    // destination earns the link's underline, as with the artists below.
-    let title = if now.album_id.is_some() || now.show_id.is_some() {
-        theme::link(ui, &now.title, theme::semibold(22.0), Color32::WHITE)
-    } else {
-        theme::text(ui, &now.title, theme::semibold(22.0), Color32::WHITE)
-    };
-    if title.clicked() {
-        if let Some(id) = &now.album_id {
-            app.actions.push(Action::Open(Page::Album(id.clone())));
-        } else if let Some(id) = &now.show_id {
-            app.actions.push(Action::Open(Page::Show(id.clone())));
-        }
-    }
-    if now.artists.is_empty() {
-        // An episode: the line under the title is the show's name.
-        let response = if now.show_id.is_some() {
-            theme::link(ui, &now.subtitle, subtitle_font, subtitle_color)
-        } else {
-            theme::text(ui, &now.subtitle, subtitle_font, subtitle_color)
-        };
-        if response.clicked()
-            && let Some(id) = &now.show_id
-        {
-            app.actions.push(Action::Open(Page::Show(id.clone())));
-        }
-    } else {
-        // egui lays a row out from its left edge whatever the row's main
-        // alignment says, so centring the names where the column centres
-        // its words takes a row measured first, handed a rect of its own
-        // width. The height is measured too: an unbounded rect would show
-        // up unbounded in the screen-reader tree.
-        let measure = |text: &str| {
-            ui.painter()
-                .layout_no_wrap(text.to_owned(), subtitle_font.clone(), subtitle_color)
-                .size()
-        };
-        let mut size = egui::Vec2::ZERO;
-        for (index, artist) in now.artists.iter().enumerate() {
-            if index > 0 {
-                size.x += measure(", ").x;
-            }
-            let measured = measure(&artist.name);
-            size.x += measured.x;
-            size.y = size.y.max(measured.y);
-        }
-        let width = size.x.min(ui.available_width());
-        let left = match align {
-            Align::Center => ui.cursor().min.x + (ui.available_width() - width) / 2.0,
-            _ => ui.cursor().min.x,
-        };
-        let mut row = ui.new_child(
-            UiBuilder::new()
-                .max_rect(Rect::from_min_size(
-                    pos2(left, ui.cursor().min.y),
-                    vec2(width, size.y),
-                ))
-                .layout(Layout::left_to_right(Align::Center)),
-        );
-        row.spacing_mut().item_spacing.x = 0.0;
-        for (index, artist) in now.artists.iter().enumerate() {
-            if index > 0 {
-                theme::text(&mut row, ", ", subtitle_font.clone(), subtitle_color);
-            }
-            let response = if artist.id.is_some() {
-                theme::link(
-                    &mut row,
-                    &artist.name,
-                    subtitle_font.clone(),
-                    subtitle_color,
-                )
-            } else {
-                theme::text(
-                    &mut row,
-                    &artist.name,
-                    subtitle_font.clone(),
-                    subtitle_color,
-                )
-            };
-            if response.clicked()
-                && let Some(id) = &artist.id
-            {
-                app.actions.push(Action::Open(Page::Artist(id.clone())));
-            }
-        }
-    }
-}
-
-fn fullscreen_content_width(viewport_width: f32) -> f32 {
-    let available = (viewport_width - 48.0).max(0.0);
-    (viewport_width * 0.72).clamp(400.0, 960.0).min(available)
 }
 
 fn preferred_backdrop_art(small: Option<String>, large: Option<String>) -> Option<String> {
@@ -1112,7 +770,7 @@ pub fn immersive_click(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The cover is the way into immersive mode, if there is MilkDrop to go to.
-fn cover_opens_immersive(app: &mut App, ui: &egui::Ui, cover: Rect, art: bool) {
+pub(super) fn cover_opens_immersive(app: &mut App, ui: &egui::Ui, cover: Rect, art: bool) {
     #[cfg(feature = "milkdrop")]
     if art
         && ui
@@ -1126,12 +784,19 @@ fn cover_opens_immersive(app: &mut App, ui: &egui::Ui, cover: Rect, art: bool) {
     let _ = (app, ui, cover, art);
 }
 
-fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
+pub(super) fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     theme::apply_local(ui, &theme::Palette::dark());
     #[cfg(feature = "milkdrop")]
     if milkdrop_backdrop(app, ui, rect) {
         return;
     }
+    art_backdrop(app, ui, rect);
+}
+
+/// The playing cover, blurred and dimmed, filling `rect`. One song's fades
+/// into the next. Every view shares one copy, blurred once a cover. `false`
+/// when there is no cover to show.
+pub(super) fn art_backdrop(app: &mut App, ui: &egui::Ui, rect: Rect) -> bool {
     let art = app
         .now_playing()
         .and_then(|now| preferred_backdrop_art(now.art_small, now.art_url));
@@ -1146,22 +811,34 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let (tint, veil) = backdrop_layers(image.map(|_| app.lyrics_backdrop.is_opaque()));
     if let (Some((texture, size)), Some(tint)) = (image, tint) {
         let uv = cover_uv(rect.size(), size);
-        let tint = tint.map(Color32::from_gray);
+        let fading = app.lyrics_backdrop.fading(ui.ctx());
+        if let Some((previous, _)) = &fading {
+            let uv = cover_uv(rect.size(), previous.resolution_vec2());
+            painter.add(shaded_image(
+                previous.id(),
+                rect,
+                uv,
+                tint.map(Color32::from_gray),
+            ));
+        }
+        let shown = fading.map_or(1.0, |(_, shown)| shown);
+        let tint = tint.map(|shade| Color32::from_gray(shade).gamma_multiply(shown));
         painter.add(shaded_image(texture, rect, uv, tint));
     }
     if let Some(veil) = veil {
         let [top, bottom] = veil.map(Color32::from_black_alpha);
         painter.add(widgets::vertical_gradient(rect, top, bottom));
     }
+    image.is_some()
 }
 
 /// How much of its light the backdrop keeps at the top of the view and at
 /// the bottom. It darkens downwards, so the words and the player bar read
 /// over any cover.
-const BACKDROP_LIGHT: [f32; 2] = [135.0 / 255.0, 135.0 / 255.0 * 160.0 / 255.0];
+const BACKDROP_LIGHT: [f32; 2] = [0.7, 0.7];
 
 /// The tint of the blurred art before anything darkens it.
-const BACKDROP_ART: u8 = 180;
+const BACKDROP_ART: u8 = 255;
 
 /// What the backdrop paints, each as its shade at the top and at the bottom
 /// of the view: the tint of the blurred art, and black over the whole view.
@@ -1215,78 +892,26 @@ fn cover_uv(view: egui::Vec2, image: egui::Vec2) -> Rect {
     Rect::from_center_size(pos2(0.5, 0.5), size)
 }
 
-fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
-    let palette = theme::Palette::dark();
-    ui.horizontal(|ui| {
-        theme::text(
-            ui,
-            gettext(app.locale, "Lyrics"),
-            theme::bold(18.0),
-            palette.text,
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::icon_button(
-                ui,
-                Icon::Shrink,
-                18.0,
-                palette.text,
-                palette.text,
-                &gettext(app.locale, "Leave full screen (Esc)"),
-            )
-            .clicked()
-            {
-                app.actions.push(Action::SetLyricsFullscreen(false));
-            }
-            let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
-            if loaded
-                && !app.lyrics_following
-                && theme::pill_button(
-                    ui,
-                    &palette,
-                    &pgettext(app.locale, "lyrics", "Follow"),
-                    false,
-                )
-                .clicked()
-            {
-                app.actions.push(Action::FollowLyrics);
-            }
-        });
-    });
-}
-
-/// The narrow full-screen heading: the cover at 52 points with its title and
-/// artists beside it, clickable like the wide view's, above the words.
-fn track_heading(app: &mut App, ui: &mut egui::Ui) {
-    if let Some(now) = app.now_playing() {
-        ui.horizontal(|ui| {
-            let size = 52.0;
-            let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-            widgets::playing_cover(
-                ui,
-                &theme::Palette::dark(),
-                app.backend.art(),
-                "lyrics-heading",
-                app.small_art(&now, size),
-                rect,
-                4.0,
-            );
-            let art = now.art_url.is_some() || now.art_small.is_some();
-            cover_opens_immersive(app, ui, rect, art);
-            ui.vertical(|ui| {
-                clickable_track_text(
-                    app,
-                    ui,
-                    &now,
-                    theme::regular(13.0),
-                    Color32::from_gray(235),
-                    Align::Min,
-                );
-            });
-        });
+/// A whole line, its rows kept to `align`. A line that reads right to left
+/// keeps its own edge.
+fn line_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    wrap: f32,
+    align: Align,
+) -> std::sync::Arc<egui::Galley> {
+    if align == Align::Min || crate::bidi::is_rtl(text) {
+        return crate::bidi::layout(painter, text, font, color, wrap, usize::MAX, None);
     }
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, wrap);
+    job.halign = align;
+    job.wrap.break_anywhere = false;
+    painter.layout_job(job)
 }
 
-fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
+pub(super) fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui, align: Align) {
     let palette = theme::Palette::dark();
     let Some(now) = app.now_playing() else {
         widgets::empty_state(
@@ -1368,13 +993,11 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     // for its full size all along, so growing can't rewrap its words.
     // A line takes 300 ms to light up or fade.
     // A moving picture asks more of the quiet lines than a still one.
-    let quiet = palette
-        .text
-        .gamma_multiply(if app.milkdrop_behind_lyrics() {
-            0.62
-        } else {
-            0.42
-        });
+    let quiet = Color32::WHITE.gamma_multiply(if app.milkdrop_behind_lyrics() {
+        0.62
+    } else {
+        0.5
+    });
     ui.spacing_mut().scroll.fade.strength = 0.0;
     let mut sung_in_view = false;
     egui::ScrollArea::vertical()
@@ -1411,7 +1034,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     crate::motion::seconds(ui.ctx(), 0.3),
                 );
                 let color = if lyrics.synced {
-                    blend(quiet, app.palette.accent, lit)
+                    blend(quiet, Color32::WHITE, lit)
                 } else {
                     palette.text
                 };
@@ -1445,11 +1068,10 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                     Filling {
                         quiet,
                         bright: color,
+                        align,
                     },
                 )
-                .unwrap_or_else(|| {
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None)
-                });
+                .unwrap_or_else(|| line_galley(ui.painter(), text, font, color, wrap, align));
                 let galley = scaled(galley, scale);
                 let center = ui.cursor().top() + galley.size().y * 0.5;
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)
@@ -1523,7 +1145,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fullscreen_content_width, preferred_backdrop_art};
+    use super::preferred_backdrop_art;
 
     /// The room past the last line is only what the centre of the line being
     /// sung still needs to reach its place: none when the lines below already
@@ -1688,14 +1310,11 @@ mod tests {
     /// at the bottom. Without art the same black lies over the bare window.
     #[test]
     fn the_backdrop_is_one_layer_as_dark_as_the_three_it_was() {
-        let veiled = 1.0 - 120.0 / 255.0;
-        let shaded = veiled * (1.0 - 95.0 / 255.0);
         let (tint, veil) = super::backdrop_layers(Some(true));
-        let art = |light: f32| (180.0 * light).round() as u8;
-        assert_eq!(tint, Some([art(veiled), art(shaded)]));
-        assert_eq!(tint, Some([95, 60]));
+        // The reference full screen keeps 70% of the cover's light.
+        assert_eq!(tint, Some([179, 179]));
         assert_eq!(veil, None, "art that fills its picture needs no black");
-        assert_eq!(super::backdrop_layers(None), (None, Some([120, 170])));
+        assert_eq!(super::backdrop_layers(None), (None, Some([77, 77])));
     }
 
     /// A cover with see-through parts shows the window through them, and
@@ -1704,11 +1323,8 @@ mod tests {
     #[test]
     fn a_see_through_cover_keeps_the_black_over_it() {
         let (tint, veil) = super::backdrop_layers(Some(false));
-        assert_eq!(tint, Some([180, 180]));
-        assert_eq!(veil, Some([120, 170]));
-        let under = |veil: u8| (180.0 * (1.0 - f32::from(veil) / 255.0)).round() as u8;
-        let (whole, _) = super::backdrop_layers(Some(true));
-        assert_eq!(whole, Some([under(120), under(170)]));
+        assert_eq!(tint, Some([255, 255]));
+        assert_eq!(veil, Some([77, 77]));
     }
 
     /// A line asks for frames only while one of its words is filling: before
@@ -1771,17 +1387,6 @@ mod tests {
             Some(large)
         );
         assert_eq!(preferred_backdrop_art(None, None), None);
-    }
-
-    #[test]
-    fn fullscreen_content_width_never_inverts_a_narrow_viewport() {
-        for viewport_width in [0.0, 24.0, 47.0, 48.0, 64.0, 760.0, 2_000.0] {
-            let width = fullscreen_content_width(viewport_width);
-            assert!(width >= 0.0);
-            assert!(width <= (viewport_width - 48.0).max(0.0));
-        }
-        assert_eq!(fullscreen_content_width(47.0), 0.0);
-        assert_eq!(fullscreen_content_width(2_000.0), 960.0);
     }
 
     /// A white picture ends up as dark as the dimmed art, and full white

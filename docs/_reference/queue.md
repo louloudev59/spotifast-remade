@@ -175,6 +175,11 @@ Since 0.8.0, selecting several playlist rows and choosing
 For example, selecting B, C, B adds all three rows. A repeated click still
 counts once, and the notification reports only the rows actually added.
 
+**Smart shuffle** shows its coming songs in *Next up*, marked with a sparkle,
+as every third song. Each moves to *Playing next* just before its turn, once
+you have no songs of your own there. Playing one early adds it to the queue. Turning it off, or starting another playlist,
+takes a waiting suggestion back out on this computer.
+
 11. **Dragging within *Playing next* reorders it, only on this computer.**
     Neither the Web API nor librespot can reorder or insert into a live
     queue; the only way to change one is to clear it and re-add its songs

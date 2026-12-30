@@ -5,7 +5,7 @@ use std::sync::Arc;
 use egui::{Align, Frame, Layout, Margin, Rect, UiBuilder};
 
 use crate::api::models::PlayableItem;
-use crate::app::App;
+use crate::app::{App, NextUp};
 use crate::i18n::{Locale, gettext};
 use crate::model::{Action, DragTrack, Loadable, QueueTab, RowContext};
 use crate::theme::{self, Icon};
@@ -50,7 +50,7 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
         .show_separator_line(false)
         .frame(
             Frame::new()
-                .fill(palette.panel)
+                .fill(theme::glass(ui.ctx(), palette.panel))
                 .inner_margin(Margin::symmetric(12, 12)),
         );
     let response = panel.show(ui, |ui| {
@@ -543,7 +543,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 },
                 crate::motion::seconds(ui.ctx(), 0.12),
             );
-            queue_row(app, ui, index, compact, shift);
+            queue_row(app, ui, index, index + 1, compact, shift);
             ui.allocate_space(egui::vec2(width, gap));
         });
         if let Some(slot) = move_slot {
@@ -604,10 +604,21 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             palette.text,
         );
         ui.add_space(4.0);
-        let unqueued = queue_len - queued_len;
-        warm_queue_covers(ui, app, queued_len, unqueued, row_height, compact);
-        widgets::virtual_rows(ui, queue_len - queued_len, row_height, |ui, index| {
-            queue_row(app, ui, queued_len + index, compact, 0.0);
+        // Smart shuffle's coming songs sit where they will play.
+        let rows = app.next_up_rows(queued_len, queue_len);
+        let songs = app.queue.get().map(|queue| queue.queue.as_slice());
+        widgets::warm_row_covers(ui, app, rows.len(), row_height, compact, |index| match rows
+            .get(index)?
+        {
+            NextUp::Queued(at) => songs?.get(*at),
+            NextUp::Planned(item) => Some(&**item),
+        });
+        widgets::virtual_rows(ui, rows.len(), row_height, |ui, index| {
+            let number = queued_len + index + 1;
+            match &rows[index] {
+                NextUp::Queued(at) => queue_row(app, ui, *at, number, compact, 0.0),
+                NextUp::Planned(item) => planned_row(app, ui, item, number, compact),
+            }
         });
     }
 }
@@ -762,10 +773,73 @@ fn warm_queue_covers(
     });
 }
 
-/// One row of the queue, numbered and indexed by its place in the whole
-/// queue, whichever section it sits in. `shift` parts rows around the slot
+/// A new song smart shuffle will queue when its turn comes. It is not in the
+/// player's queue yet, so playing it from here queues it instead of replacing
+/// the list that plays.
+fn planned_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    item: &PlayableItem,
+    number: usize,
+    compact: bool,
+) {
+    let top = ui.cursor().left_top();
+    let earlier = app.actions.len();
+    let context = RowContext::Uris(Arc::from([item.uri().to_string()]));
+    widgets::track_row(
+        ui,
+        app,
+        TrackRow {
+            index: 0,
+            number: Some(number),
+            item,
+            context: &context,
+            show_cover: true,
+            show_album: !compact,
+            added_at: None,
+            added_by: None,
+            added_by_id: None,
+            show_added_by: false,
+            show_plays: false,
+            compact,
+            thin: false,
+            shift: 0.0,
+            picked: false,
+            picked_songs: &[],
+            picked_positions: &[],
+            position: None,
+        },
+    );
+    for action in &mut app.actions[earlier..] {
+        if matches!(action, Action::PlayFromRow { .. }) {
+            *action = Action::AddToQueue {
+                uri: item.uri().to_string(),
+                label: item.name().to_string(),
+            };
+        }
+    }
+    smart_mark(app, ui, top);
+}
+
+/// The sparkle in the corner of a row smart shuffle chose.
+fn smart_mark(app: &App, ui: &egui::Ui, top: egui::Pos2) {
+    let at = Rect::from_center_size(top + egui::vec2(9.0, 10.0), egui::Vec2::splat(11.0));
+    Icon::Sparkles
+        .image(app.palette.accent, 11.0)
+        .paint_at(ui, at);
+}
+
+/// One row of the queue, indexed by its place in the whole queue and
+/// numbered by when it plays, whichever section it sits in. `shift` parts rows around the slot
 /// a dragged row would land in, in the "Playing next" section only.
-fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shift: f32) {
+fn queue_row(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    index: usize,
+    number: usize,
+    compact: bool,
+    shift: f32,
+) {
     let Some(item) = app
         .queue
         .get()
@@ -774,12 +848,13 @@ fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shif
     else {
         return;
     };
+    let top = ui.cursor().left_top() + egui::vec2(0.0, shift);
     widgets::track_row(
         ui,
         app,
         TrackRow {
             index,
-            number: Some(index + 1),
+            number: Some(number),
             item: &item,
             context: &RowContext::Queue,
             show_cover: true,
@@ -798,4 +873,7 @@ fn queue_row(app: &mut App, ui: &mut egui::Ui, index: usize, compact: bool, shif
             position: None,
         },
     );
+    if app.is_smart_song(item.uri()) {
+        smart_mark(app, ui, top);
+    }
 }

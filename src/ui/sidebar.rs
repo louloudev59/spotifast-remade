@@ -557,10 +557,114 @@ fn permute<T>(entries: &mut [T], order: &[usize]) {
     }
 }
 
+/// The strip along the left edge that brings the sidebar in.
+const HOVER_EDGE: f32 = 8.0;
+/// How far past the sidebar the pointer may stray before it leaves.
+const HOVER_SLACK: f32 = 12.0;
+/// How long the pointer stays at the edge, or away, before anything moves.
+const HOVER_IN: f64 = 0.12;
+const HOVER_OUT: f64 = 0.35;
+const HOVER_TIME: f32 = 0.28;
+
+/// Whether the hovered sidebar should be open, given whether it `was`, and
+/// where the pointer is. `None` is a pointer outside the window.
+fn hover_wants(was: bool, pointer: Option<egui::Pos2>, room: Rect, width: f32) -> bool {
+    pointer.is_some_and(|pos| {
+        let reach = if was { width + HOVER_SLACK } else { HOVER_EDGE };
+        pos.x <= room.left() + reach && (was || room.y_range().contains(pos.y))
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+struct Hover {
+    open: bool,
+    /// Since when the pointer has asked for the other state.
+    turning: Option<f64>,
+    /// The width the sidebar last drew at.
+    width: f32,
+}
+
+/// The sidebar while it is not pinned: out of the way until the pointer
+/// reaches the left edge, then it slides in and pushes the page aside.
+pub fn show_on_hover(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::unique("sidebar-hover");
+    let room = ui.available_rect_before_wrap();
+    let mut state = ctx
+        .data(|data| data.get_temp::<Hover>(id))
+        .unwrap_or_default();
+    if state.width <= 0.0 {
+        state.width = app.settings.sidebar_width;
+    }
+    let (time, pointer, held) = ctx.input(|input| {
+        (
+            input.time,
+            input.pointer.hover_pos(),
+            input.pointer.any_down(),
+        )
+    });
+    // A menu, a rename or a drag that began here keeps it open.
+    let busy = state.open && (held || egui::Popup::is_any_open(&ctx) || ctx.text_edit_focused());
+    let blocked = !state.open && app.dialog.is_some();
+    let wants = !blocked && (busy || hover_wants(state.open, pointer, room, state.width));
+    if wants == state.open {
+        state.turning = None;
+    } else {
+        let since = *state.turning.get_or_insert(time);
+        let wait = if wants { HOVER_IN } else { HOVER_OUT };
+        let left = wait - (time - since);
+        if left <= 0.0 {
+            state.open = wants;
+            state.turning = None;
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        }
+    }
+    let shown = ctx.animate_bool_with_time_and_easing(
+        id.with("shown"),
+        state.open,
+        crate::motion::seconds(&ctx, HOVER_TIME),
+        egui::emath::easing::cubic_out,
+    );
+    if shown > 0.0 {
+        let width = state.width;
+        egui::Panel::left("sidebar-hover-room")
+            .exact_size((width * shown).max(1.0))
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new())
+            .show(ui, |ui| {
+                let opening = ui.max_rect();
+                ui.allocate_space(ui.available_size());
+                // Laid out at its full width and slid in, so nothing inside
+                // is squeezed while it moves.
+                let left = opening.right() - width;
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("sidebar-hover-inner")
+                        .max_rect(Rect::from_min_max(
+                            pos2(left, opening.top()),
+                            pos2(left + room.width(), opening.bottom()),
+                        )),
+                );
+                inner.set_clip_rect(opening.intersect(ui.clip_rect()));
+                state.width = panel(app, &mut inner);
+            });
+    }
+    ctx.data_mut(|data| data.insert_temp(id, state));
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    panel(app, ui);
+}
+
+/// Draws the sidebar and answers how wide it came out.
+fn panel(app: &mut App, ui: &mut egui::Ui) -> f32 {
     let palette = app.palette;
     let expanded_art = has_expanded_art(app);
-    let floating_art = app.settings.sidebar_grid && expanded_art;
+    let floating_art = (app.settings.sidebar_grid && expanded_art)
+            // Over the backdrop, the mask it needs would show as a solid band.
+     && !theme::has_backdrop(ui.ctx());
     // The traffic lights float over the top-left of the sidebar now, so the
     // first nav row has to start below them.
     let top = 12
@@ -583,12 +687,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .default_size(app.settings.sidebar_width)
         .size_range(fit.range.clone())
         .show_separator_line(false)
-        .frame(Frame::new().fill(palette.panel).inner_margin(Margin {
-            left: 12,
-            right: 8,
-            top,
-            bottom: if expanded_art { 0 } else { 8 },
-        }));
+        .frame(
+            Frame::new()
+                .fill(theme::glass(ui.ctx(), palette.panel))
+                .inner_margin(Margin {
+                    left: 12,
+                    right: 8,
+                    top,
+                    bottom: if expanded_art { 0 } else { 8 },
+                }),
+        );
     let response = panel.show(ui, |ui| {
         let art_rect = expanded_art.then(|| expanded_art_rect(ui));
         if let Some(rect) = art_rect.filter(|_| !floating_art) {
@@ -609,6 +717,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.settings.sidebar_width = width;
         app.actions.push(Action::SettingsChanged);
     }
+    width
 }
 
 fn expanded_art_rect(ui: &egui::Ui) -> Rect {
@@ -1077,6 +1186,17 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     .clicked()
     {
         app.actions.push(Action::FocusSearch);
+    }
+    if nav_row(
+        ui,
+        &palette,
+        Icon::AudioLines,
+        super::stats::say(locale, "Statistics", "Statistiques"),
+        page == Page::Stats,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::Open(Page::Stats));
     }
     ui.add_space(10.0);
     ui.painter().hline(
@@ -3192,5 +3312,25 @@ mod ordering_tests {
         apply_actions(&mut app);
         assert_eq!(full_playlist_order(&app).last().unwrap(), LIKED_SONGS_KEY);
         app.backend.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn the_edge_opens_it_and_the_whole_sidebar_keeps_it_open() {
+        let room = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1280.0, 712.0));
+        let at = |x: f32, y: f32| Some(pos2(x, y));
+        assert!(hover_wants(false, at(3.0, 300.0), room, 250.0));
+        assert!(!hover_wants(false, at(40.0, 300.0), room, 250.0));
+        assert!(
+            !hover_wants(false, at(3.0, 760.0), room, 250.0),
+            "the player bar"
+        );
+        assert!(hover_wants(true, at(240.0, 300.0), room, 250.0));
+        assert!(!hover_wants(true, at(300.0, 300.0), room, 250.0));
+        assert!(!hover_wants(true, None, room, 250.0));
     }
 }

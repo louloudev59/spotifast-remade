@@ -177,6 +177,14 @@ msgstr "Lire"
 msgid "Unpin"
 msgstr "Désépingler"
 
+#: src/ui/fullscreen.rs
+msgid "Pin the clock"
+msgstr "Épingler l’heure"
+
+#: src/ui/fullscreen.rs
+msgid "Unpin the clock"
+msgstr "Désépingler l’heure"
+
 #: src/ui/sidebar.rs:2105
 msgid "Pin to top"
 msgstr "Épingler en haut"
@@ -253,6 +261,19 @@ msgstr "Terminé"
 #: src/ui/new_releases.rs:146
 msgid "Shuffle"
 msgstr "Lecture aléatoire"
+
+#: src/ui/player_bar.rs src/ui/fullscreen.rs src/ui/collection.rs
+#: src/ui/new_releases.rs
+msgid "Smart shuffle"
+msgstr "Lecture aléatoire intelligente"
+
+#: src/app/smart_shuffle.rs
+msgid "Smart shuffle is on. New songs will join the ones you play"
+msgstr "Lecture aléatoire intelligente activée. De nouveaux titres vont s'ajouter à votre écoute"
+
+#: src/app/smart_shuffle.rs
+msgid "Couldn't find new songs. Trying again with the next song"
+msgstr "Aucun nouveau titre trouvé. Nouvel essai au prochain titre"
 
 #: src/ui/player_bar.rs:840
 msgid "Previous"

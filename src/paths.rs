@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 /// logs of its runs.
 const FOLDERS: fastframe_dirs::App = fastframe_dirs::App {
     not_copied: &["instance", "spotifast.log", "spotifast.1.log", "panic.log"],
-    ..fastframe_dirs::App::new("spotifast", "me", "paolino", "spotifast")
+    // This personal build keeps its own folders, so it never reads or writes
+    // the settings, history and sign-in of an installed Spotifast.
+    ..fastframe_dirs::App::new("spotifast-custom", "me", "paolino", "spotifast-custom")
 };
 
 #[derive(Clone, Debug)]
@@ -161,6 +163,11 @@ impl AppDirs {
         self.state.join("history.json")
     }
 
+    /// Every listen made here, a file a month. See [`crate::listens`].
+    pub fn listens_dir(&self) -> PathBuf {
+        self.state.join("listens")
+    }
+
     pub fn shared_web_token_file(&self) -> PathBuf {
         self.state.join("shared_web_api_token.json")
     }
@@ -301,7 +308,7 @@ fn account_file_name(account_id: &str) -> String {
 /// What eframe remembers about the main window, in the folder it picks
 /// itself, which on Windows is `%APPDATA%\spotifast\data`.
 pub fn installed_window_file() -> Option<PathBuf> {
-    eframe::storage_dir("spotifast").map(|dir| dir.join("app.ron"))
+    eframe::storage_dir("spotifast-custom").map(|dir| dir.join("app.ron"))
 }
 
 /// Gives a portable copy that has no window file yet a copy of `from`, so
@@ -467,7 +474,8 @@ mod tests {
     /// they always had.
     #[test]
     fn the_per_user_folders_are_the_ones_spotifast_always_used() {
-        let Some(project) = directories::ProjectDirs::from("me", "paolino", "spotifast") else {
+        let Some(project) = directories::ProjectDirs::from("me", "paolino", "spotifast-custom")
+        else {
             return;
         };
         let dirs = AppDirs::installed();
