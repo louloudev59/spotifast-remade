@@ -437,8 +437,14 @@ impl App {
         !upcoming && !listed && !liked
     }
 
-    /// Takes the waiting suggestion out of the queue. Only this computer's
-    /// queue can be rewritten; on another device the song stays.
+    /// Drops a planned song: it is not offered again until the app restarts.
+    pub(super) fn dismiss_smart_song(&mut self, uri: &str) {
+        let smart = &mut self.smart_shuffle;
+        smart.ideas.retain(|song| song.uri != uri);
+        smart.offered.insert(uri.to_string());
+    }
+
+    /// Takes the waiting suggestion out of the queue, where it can be edited.
     fn withdraw_smart_song(&mut self) {
         let Some(uri) = self.smart_shuffle.pending.take() else {
             return;

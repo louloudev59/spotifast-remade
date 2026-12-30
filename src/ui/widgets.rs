@@ -1346,8 +1346,7 @@ fn item_menu_at(
             label: label.clone(),
         });
     }
-    // Only a song the user queued, and only on this computer's queue: the
-    // context's rows play themselves, and no other queue can be rewritten.
+    // Any upcoming row, while something here can edit the queue it is in.
     if let (Some(RowContext::Queue), Some(index)) = (context, index)
         && app.can_remove_from_queue(index)
         && menu_item(
@@ -2160,7 +2159,16 @@ fn track_row_contents(
 
     // Duration.
     let duration_rect = Rect::from_min_size(pos2(x, rect.top()), vec2(cols.duration, row_height));
-    duration_cell(ui, &palette, &row, duration_rect);
+    if !remove_cell(
+        ui,
+        app,
+        &row,
+        &look,
+        duration_rect,
+        ids.scope.with("queue-remove"),
+    ) {
+        duration_cell(ui, &palette, &row, duration_rect);
+    }
     x += cols.duration;
 
     // More.
@@ -2327,16 +2335,14 @@ pub(crate) fn set_row_drag(
         _ => None,
     };
     // Keep the source index for moves within an editable playlist, or
-    // within the manually queued section while it can be rewritten.
+    // within the queue while it can be edited.
     let from = (items.len() == 1)
         .then(|| match row.context {
             RowContext::Context {
                 editable_playlist: Some((id, _)),
                 ..
             } => Some((id.clone(), row.index as u32)),
-            RowContext::Queue
-                if row.index < app.queued_rows_len() && app.queue_locally_reorderable() =>
-            {
+            RowContext::Queue if app.can_remove_from_queue(row.index) => {
                 Some(("queue".to_string(), row.index as u32))
             }
             _ => None,
@@ -2854,6 +2860,44 @@ pub(crate) fn duration_cell(ui: &Ui, palette: &Palette, row: &TrackRow<'_>, cell
         theme::regular(13.0),
         palette.secondary,
     );
+}
+
+/// The button that takes a queue row out, in place of its length while the
+/// row is hovered. Whether it was drawn.
+fn remove_cell(
+    ui: &Ui,
+    app: &mut App,
+    row: &TrackRow<'_>,
+    look: &RowLook,
+    cell: Rect,
+    id: egui::Id,
+) -> bool {
+    let queued = matches!(row.context, RowContext::Queue) && app.can_remove_from_queue(row.index);
+    if !(look.hovered && (queued || app.drawing_planned_row)) {
+        return false;
+    }
+    let uri = row.item.uri().to_string();
+    let button = theme::icon_button_in_cell(
+        ui,
+        id,
+        cell,
+        Icon::X,
+        16.0,
+        app.palette.secondary,
+        app.palette.text,
+        false,
+        &gettext(app.locale, "Remove from queue"),
+    );
+    if button.clicked() {
+        app.actions.push(if queued {
+            Action::RemoveFromQueue {
+                rows: vec![(row.index, uri)],
+            }
+        } else {
+            Action::DismissSmartSong(uri)
+        });
+    }
+    true
 }
 
 /// The More button and its menu, `menu_id`, in its cell, `more_rect`:

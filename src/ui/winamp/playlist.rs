@@ -663,7 +663,7 @@ fn add_menu(app: &mut App, ui: &mut egui::Ui) {
 
 fn rem_menu(app: &mut App, ui: &mut egui::Ui, rows: &[Row]) {
     let locale = app.locale;
-    // Selection is by list row; only the songs the user queued can go.
+    // Selection is by list row; the playing song is not in the queue.
     let removable: Vec<(usize, String)> = rows
         .iter()
         .enumerate()
@@ -675,7 +675,7 @@ fn rem_menu(app: &mut App, ui: &mut egui::Ui, rows: &[Row]) {
         !removable.is_empty(),
         egui::Button::new(gettext(locale, "Remove selected").as_ref()),
     );
-    if !app.queue_locally_reorderable() {
+    if !app.queue_editable() {
         remove = remove.on_disabled_hover_text(
             gettext(locale, "You can only change this computer's queue.").as_ref(),
         );
@@ -903,6 +903,7 @@ mod tests {
             .iter()
             .map(|item| item.uri().to_string())
             .collect();
+        let next_up = app.queue.get().unwrap().queue[2].uri().to_string();
         app.manual_queue = queued.clone();
         let (rows, _) = rows(&app, now.as_ref());
         assert!(rows[0].current);
@@ -941,7 +942,7 @@ mod tests {
         assert!(
             matches!(
                 app.actions.as_slice(),
-                [Action::RemoveFromQueue { rows }] if *rows == [(1, queued[1].clone())]
+                [Action::RemoveFromQueue { rows }] if *rows == [(1, queued[1].clone()), (2, next_up.clone())]
             ),
             "{:?}",
             app.actions

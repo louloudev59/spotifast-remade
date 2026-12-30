@@ -180,30 +180,27 @@ as every third song unless Settings says otherwise. Each moves to *Playing next*
 you have no songs of your own there. Playing one early adds it to the queue. Turning it off, or starting another playlist,
 takes a waiting suggestion back out on this computer.
 
-11. **Dragging within *Playing next* reorders it, only on this computer.**
-    Neither the Web API nor librespot can reorder or insert into a live
-    queue; the only way to change one is to clear it and re-add its songs
-    in the new order, which reaches nothing but the engine actually playing
-    them. So dropping a song, dragged from elsewhere, at a position in
-    *Playing next* inserts it there, and dragging a row already in
-    *Playing next* elsewhere in the same section moves it, only while this
-    computer is the active player. Otherwise a song dropped from elsewhere
-    still just adds to the end, exactly like **Add to queue**. *Next up*
-    is never a drop target: it plays from the current context, not from a
-    list Spotifast can rewrite. While *Playing next* is empty, drop the
-    song on the player bar's Queue button instead.
+11. **Rows of the queue move by dragging.** Within *Playing next* a row moves
+    to where you drop it. A *Next up* row dropped in *Playing next* joins the
+    songs you queued. With Soloist or another device playing, a *Next up* row
+    also moves within *Next up*; the built-in player cannot place a song
+    among the playlist's, so there it only moves up into *Playing next*.
+
+    A song dragged from elsewhere is inserted at a position in *Playing next*
+    only while the built-in player is active. Otherwise it is added at the
+    end, like **Add to queue**. *Next up* takes no song from elsewhere. While
+    *Playing next* is empty, drop the song on the player bar's Queue button.
 
     Dropping a row of the queue back on the queue never queues its song a
-    second time. Where the row cannot move, because another device is
-    playing or because it is a *Next up* row, the drop does nothing. The
-    same holds for a row still held when its song starts and the queue
-    empties. To hear the song again, use **Add to queue**, or drop the
-    row on the player bar's Queue button.
+    second time. Smart shuffle's coming songs keep their places in *Next up*,
+    but can be dropped in *Playing next*.
 
-12. **A song you queued can be removed on its own, only on this
-    computer.** Right-click a row under *Playing next*, or open its **…**
-    menu, and choose **Remove from queue**. Only that row leaves: other
-    copies of the song stay, and so does *Next up*. Like a move, this
-    rewrites the queue by clearing it and re-adding the rest, so it is
-    offered only while this computer is the active player. *Next up* rows
-    have no such entry; they play from the current context.
+12. **Any upcoming song can be removed.** Point at a row and press the **X**
+    that replaces its length, or choose **Remove from queue** from its menu.
+    Only that row leaves: other copies of the song stay. A song smart shuffle
+    planned leaves the plan, and is not offered again until the app restarts.
+    Nothing is removed from the playlist itself.
+
+    On another device, Soloist included, moving and removing need the
+    playback session (**Settings → Playback**), because Spotify's Web API has
+    no such command. A device that refuses keeps its queue.

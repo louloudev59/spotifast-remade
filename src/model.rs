@@ -1421,6 +1421,15 @@ pub enum Action {
         from: usize,
         to: usize,
     },
+    /// Move a row of "Next up" before the row at `to`: within its section,
+    /// or up among the songs queued by hand when `queued` says so.
+    MoveNextUp {
+        from: usize,
+        to: usize,
+        queued: bool,
+    },
+    /// Drop a song smart shuffle plans to play.
+    DismissSmartSong(String),
     /// Insert dragged songs into "Playing next" at a position, instead of
     /// always appending like `QueueMany`. Falls back to appending when the
     /// local player is not the active target.
@@ -1428,10 +1437,8 @@ pub enum Action {
         items: Vec<PlayableItem>,
         position: usize,
     },
-    /// Take rows out of the manually queued "Playing next" section, each
-    /// named by its index in the queue and the song it holds there. Only
-    /// applied while the local player is the active target; see
-    /// [`crate::app::App::queue_locally_reorderable`].
+    /// Take rows out of the queue, each named by its index in it and the
+    /// song it holds there; see [`crate::app::App::queue_editable`].
     RemoveFromQueue {
         rows: Vec<(usize, String)>,
     },

@@ -1048,6 +1048,13 @@ pub enum Command {
         playlist: Option<String>,
         generation: u64,
     },
+    /// Edit the queue of the other device that plays.
+    EditQueue(crate::connect_queue::QueueEdit),
+    /// Internal: how an edit went, for the session it was asked in.
+    QueueEdited {
+        session_generation: u64,
+        result: Result<(), String>,
+    },
     /// Internal: smart shuffle's songs, for the session they were asked in.
     SmartShuffleResolved {
         session_generation: u64,
@@ -1298,6 +1305,8 @@ pub enum Event {
     /// The header the streaming session read for a library playlist the
     /// Web API listed blank.
     PlaylistHeader(Box<crate::api::models::Playlist>),
+    /// How an edit of another device's queue went.
+    QueueEdited(Result<(), String>),
     /// New songs for smart shuffle, for the request `generation`.
     SmartShuffle {
         generation: u64,
@@ -1403,6 +1412,8 @@ pub struct Backend {
     queued_tracks: std::sync::Mutex<Vec<String>>,
     #[cfg(test)]
     player_commands: std::sync::Mutex<Vec<PlayerCommand>>,
+    #[cfg(test)]
+    queue_edits: std::sync::Mutex<Vec<crate::connect_queue::QueueEdit>>,
     #[cfg(test)]
     album_type_requests: std::sync::Mutex<Vec<Vec<String>>>,
     #[cfg(test)]
@@ -1514,6 +1525,8 @@ impl Backend {
             queued_tracks: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             player_commands: std::sync::Mutex::new(Vec::new()),
+            #[cfg(test)]
+            queue_edits: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
             album_type_requests: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1934,6 +1947,18 @@ impl Backend {
     #[cfg(test)]
     pub(crate) fn take_player_commands(&self) -> Vec<PlayerCommand> {
         std::mem::take(&mut *self.player_commands.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_queue_edits(&self) -> Vec<crate::connect_queue::QueueEdit> {
+        std::mem::take(&mut *self.queue_edits.lock().unwrap())
+    }
+
+    /// Edits the queue of the other device that plays.
+    pub fn edit_queue(&self, edit: crate::connect_queue::QueueEdit) {
+        #[cfg(test)]
+        self.queue_edits.lock().unwrap().push(edit.clone());
+        self.send(Command::EditQueue(edit));
     }
 
     pub fn player(&self, command: PlayerCommand) {
@@ -3430,6 +3455,15 @@ impl Worker {
                 } => {
                     self.smart_waiting = Some((seed, playlist, generation));
                     self.find_smart_songs();
+                }
+                Command::EditQueue(edit) => self.edit_queue(edit),
+                Command::QueueEdited {
+                    session_generation,
+                    result,
+                } => {
+                    if self.signed_in && session_generation == *self.session.borrow() {
+                        self.emit(Event::QueueEdited(result));
+                    }
                 }
                 Command::SmartShuffleResolved {
                     session_generation,
@@ -5253,6 +5287,25 @@ impl Worker {
             self.emit(Event::PlaylistHeader(Box::new(header)));
         }
         self.start_playlist_header_lookup();
+    }
+
+    fn edit_queue(&self, edit: crate::connect_queue::QueueEdit) {
+        let session_generation = *self.session.borrow();
+        let commands = self.commands.clone();
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            let result = match engine {
+                Some(engine) => engine.edit_queue(&edit).await,
+                None => Err("the playback session is not connected".into()),
+            };
+            if let Err(error) = &result {
+                log::warn!("connect queue: {error}");
+            }
+            let _ = commands.send(Command::QueueEdited {
+                session_generation,
+                result,
+            });
+        });
     }
 
     /// Asks the streaming session for smart shuffle's songs, once it is ready.

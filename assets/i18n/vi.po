@@ -4411,3 +4411,8 @@ msgstr ""
 #: src/app/smart_shuffle.rs
 msgid "Couldn't find new songs. Trying again with the next song"
 msgstr ""
+
+#. Translators: {error} is an error message.
+#: src/app.rs
+msgid "Couldn't change the queue: {error}"
+msgstr ""

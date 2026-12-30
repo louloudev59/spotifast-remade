@@ -638,6 +638,11 @@ pub struct Engine {
     notify: Notify,
     /// When a bulk playlist read last timed out on this session.
     bulk_stalled_at: Mutex<Option<Instant>>,
+    /// The last state Spotify pushed for the account's playing device.
+    clusters: Arc<tokio::sync::watch::Sender<Option<Cluster>>>,
+    /// Held during an edit of another device's queue: each starts from the
+    /// list the one before it left.
+    queue_edit: tokio::sync::Mutex<()>,
 }
 
 /// How long bulk playlist reads leave a session alone after one timed out.
@@ -727,11 +732,22 @@ impl Engine {
         // Subscribed before the Spirc task starts the dealer, while its
         // builder still takes subscriptions. Without it the interface still
         // polls; it only learns of other devices' changes later.
+        let clusters = Arc::new(tokio::sync::watch::Sender::new(None));
         match session
             .dealer()
             .listen_for("hm://connect-state/v1/cluster", Message::from_raw)
         {
             Ok(updates) => {
+                let latest = Arc::clone(&clusters);
+                let updates: BoxedStreamResult<ClusterUpdate> = updates;
+                let updates: BoxedStreamResult<ClusterUpdate> =
+                    Box::pin(futures_util::StreamExt::inspect(updates, move |update| {
+                        if let Ok(update) = update
+                            && let Some(cluster) = update.cluster.as_ref()
+                        {
+                            latest.send_replace(Some(cluster.clone()));
+                        }
+                    }));
                 tokio::spawn(watch_cluster(
                     updates,
                     config.device_id(),
@@ -798,6 +814,8 @@ impl Engine {
             closing,
             audio,
             carrying: std::sync::atomic::AtomicBool::new(carrying),
+            clusters,
+            queue_edit: tokio::sync::Mutex::new(()),
             watch,
             notify: held_notify,
             bulk_stalled_at: Mutex::new(None),
@@ -1045,6 +1063,12 @@ impl Engine {
     /// The streaming session, for reads that need no Web API quota.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// Edits the queue of the device that plays, when it is not this one.
+    pub async fn edit_queue(&self, edit: &crate::connect_queue::QueueEdit) -> Result<(), String> {
+        let _one_at_a_time = self.queue_edit.lock().await;
+        crate::connect_queue::send(&self.session, &self.device_id, &self.clusters, edit).await
     }
 
     /// The device Spotify's Connect cluster names as playing. Known from

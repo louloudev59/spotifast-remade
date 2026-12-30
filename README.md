@@ -25,6 +25,7 @@ L'application est écrite en Rust et n'embarque pas de navigateur.
 | Fonction | Détail |
 |---|---|
 | **Aléatoire intelligent** ✨ | Un titre sur trois (réglable) est une découverte, tirée des radios Spotify et visible à l'avance dans la file. |
+| **File d'attente modifiable** | Glissez un titre pour changer l'ordre, ou retirez-le avec la croix qui apparaît au survol. Fonctionne aussi avec Soloist. |
 | **Statistiques d'écoute** | Écoutes faites dans l'app, profil stats.fm public ou tendances mondiales, avec import, export et image à partager. |
 | **Plein écran musical** | Pochette, paroles, commandes, horloge et titre suivant (touche `F`). |
 | **Interface** | Pochette floutée en arrière-plan et bibliothèque qui apparaît quand la souris touche le bord gauche. |

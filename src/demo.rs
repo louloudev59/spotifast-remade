@@ -11962,8 +11962,7 @@ mod tests {
     }
 
     /// Right-clicking a song under Playing next offers to take it out of
-    /// the queue, and doing so removes that row; a Next up row, which
-    /// plays from the context, offers no such entry (#721).
+    /// the queue, and doing so removes that row; so does a Next up row (#721).
     #[test]
     fn a_queued_rows_menu_removes_it_from_the_queue() {
         use egui::accesskit::Role;
@@ -12011,7 +12010,7 @@ mod tests {
         );
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         accessible_node(&tree, "Add to queue", Role::Button);
-        assert!(!has_remove(&tree), "a Next up row cannot be removed");
+        assert!(has_remove(&tree), "a Next up row can be removed too");
         accessible_frame(
             &ctx,
             &mut app,
@@ -12800,12 +12799,18 @@ mod tests {
             let payload = drag_row(&ctx, &mut app, start, end);
             assert_eq!(payload.items[0].uri(), otomo);
             assert!(payload.from_queue, "a Next up row is a row of the queue");
-            assert_eq!(payload.from, None, "Next up rows have no move source");
-            assert_eq!(
-                app.manual_queue, uris,
-                "a Next up row is not queued again (dropped at {end:?})"
-            );
-            assert_eq!(queue_row_uris(&app), rows, "dropped at {end:?}");
+            let queued = app.manual_queue.iter().filter(|uri| **uri == otomo).count();
+            assert_eq!(queued, 1, "it joins the queued songs once ({end:?})");
+            let shown = queue_row_uris(&app);
+            assert_eq!(shown.len(), rows.len(), "no second copy ({end:?})");
+            assert_eq!(shown[..uris.len() + 1], app.manual_queue[..]);
+            app.manual_queue.clone_from(&uris);
+            if let Loadable::Loaded(queue) = &mut app.queue {
+                queue
+                    .queue
+                    .sort_by_key(|item| rows.iter().position(|uri| uri == item.uri()));
+            }
+            frame_events(&ctx, &mut app, vec![]);
         }
 
         // The player bar's Queue button, not the queue panel's Queue tab.
@@ -12831,6 +12836,62 @@ mod tests {
             [uris.as_slice(), std::slice::from_ref(&otomo)].concat(),
             "the Queue button still queues the dropped row's song"
         );
+        app.backend.shutdown();
+    }
+
+    /// With Soloist or another device playing, Next up rows move by hand
+    /// and leave with the button that replaces their length.
+    #[test]
+    fn next_up_rows_move_and_leave_on_another_device() {
+        let (ctx, mut app) = accessible_app("queue-connect-edit");
+        app.show_queue_panel = true;
+        let uris = seed_queued_songs(&mut app);
+        app.local.playback = crate::player::Playback::Stopped;
+        app.local.track = None;
+        app.local_ready = true;
+        app.selected_device = Some("soloist".into());
+        assert!(app.connect_queue_editable());
+        for _ in 0..3 {
+            frame_events(&ctx, &mut app, vec![]);
+        }
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        let rows = queue_row_uris(&app);
+        let first = queue_panel_row(&tree, "Otomo");
+        let start = egui::pos2(first.left() + 80.0, first.center().y);
+        let end = egui::pos2(start.x, start.y + 2.0 * first.height());
+        let payload = drag_row(&ctx, &mut app, start, end);
+        assert!(payload.from.is_some());
+        let at = uris.len();
+        let moved = queue_row_uris(&app);
+        assert_ne!(moved, rows, "the row moved");
+        assert_eq!(moved.len(), rows.len());
+        assert_eq!(moved[at], rows[at + 1]);
+        assert_eq!(app.manual_queue, uris);
+        // The button sits where the length was, at the row's right edge.
+        let button = egui::pos2(first.right() - 22.0, first.center().y);
+        for event in [
+            vec![egui::Event::PointerMoved(button)],
+            vec![],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![],
+        ] {
+            frame_events(&ctx, &mut app, event);
+        }
+        let left = queue_row_uris(&app);
+        assert_eq!(left.len(), rows.len() - 1);
+        assert_eq!(left[at], moved[at + 1]);
+        assert_eq!(app.backend.take_queue_edits().len(), 2);
         app.backend.shutdown();
     }
 
@@ -13341,7 +13402,7 @@ mod tests {
                     let payload =
                         egui::DragAndDrop::payload::<DragTrack>(&ctx).expect("real source drag");
                     assert_eq!(payload.items[0].uri(), source_item.uri());
-                    assert_eq!(payload.from, None);
+                    assert_eq!(payload.from.is_some(), from_queue);
                     frame_events(&ctx, &mut app, vec![egui::Event::PointerMoved(end)]);
                     frame_events(
                         &ctx,

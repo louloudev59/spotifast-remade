@@ -10,6 +10,7 @@ pub mod autoscroll;
 pub mod backend;
 pub mod bidi;
 pub mod cast;
+pub mod connect_queue;
 pub mod credentials;
 #[cfg(any(test, feature = "demo"))]
 pub mod demo;

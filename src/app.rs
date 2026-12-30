@@ -1,5 +1,6 @@
 //! The application: state, event handling, and the actions views ask for.
 
+use crate::connect_queue::{PendingEdit, QueueEdit};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -895,6 +896,8 @@ pub struct App {
     /// so it never confirms a takeover.
     takeover_after_poll: Option<u64>,
     pub queue: Loadable<Queue>,
+    /// Set while the queue draws a song smart shuffle plans.
+    pub(crate) drawing_planned_row: bool,
     queue_fetched_at: Option<Instant>,
     /// Latest queue request sequence. Older responses are discarded.
     queue_seq: u64,
@@ -911,6 +914,9 @@ pub struct App {
     /// Songs taken out of Playing next one by one, and when, used to
     /// reject a fetch that still has one right after the queued rows.
     queue_removed: Option<(std::collections::HashSet<String>, Instant)>,
+    /// The last edit of the queue Spotify has not reported yet, used to
+    /// reject a fetch from before it.
+    queue_edit_pending: Option<PendingEdit>,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -1807,6 +1813,8 @@ impl App {
             queue_shuffle_pending: None,
             queue_reorder_pending: None,
             queue_removed: None,
+            queue_edit_pending: None,
+            drawing_planned_row: false,
             window_title: String::new(),
             library: Library::default(),
             liked_songs: crate::liked::LikedSongs::default(),
@@ -3941,6 +3949,7 @@ impl App {
                     generation,
                     result,
                 } => self.receive_radio(&seed, generation, result),
+                Event::QueueEdited(result) => self.receive_queue_edited(result),
                 Event::SmartShuffle { generation, result } => {
                     self.receive_smart_songs(generation, result);
                 }
@@ -4789,6 +4798,7 @@ impl App {
         self.queue_shuffle_pending = None;
         self.queue_reorder_pending = None;
         self.queue_removed = None;
+        self.queue_edit_pending = None;
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -8879,18 +8889,125 @@ impl App {
         self.queue_locally_reorderable() && self.queued_rows_len() > 0
     }
 
-    /// Whether the queue row at `index` is one of the manually queued
-    /// songs the active local queue lets the user take out.
-    pub fn can_remove_from_queue(&self, index: usize) -> bool {
-        self.queue_locally_reorderable() && index < self.queued_rows_len()
+    /// Whether another device plays, Soloist included, and the playback
+    /// session is there to edit its queue the way Spotify's apps do.
+    pub fn connect_queue_editable(&self) -> bool {
+        self.local_ready
+            && matches!(self.target(), Target::Remote(_))
+            && self.remote_fresh().is_some()
     }
 
-    /// Takes the chosen rows out of Playing next. The Web API cannot remove
-    /// one queued song, so like a move this rewrites the local engine's
-    /// queue by clearing it and re-adding the rest, and only that one. A
-    /// row whose index no longer holds its song is left alone.
+    /// Whether rows can be taken out of the queue or moved in it.
+    pub fn queue_editable(&self) -> bool {
+        self.queue_locally_reorderable() || self.connect_queue_editable()
+    }
+
+    /// Whether the queue row at `index` can be taken out or picked up.
+    pub fn can_remove_from_queue(&self, index: usize) -> bool {
+        self.queue_editable()
+            && self
+                .queue
+                .get()
+                .is_some_and(|queue| index < queue.queue.len())
+    }
+
+    /// Protects the queue as an edit just left it, down to row `last`, until
+    /// Spotify reports it too.
+    fn queue_edited(&mut self, last: usize) {
+        let Loadable::Loaded(queue) = &self.queue else {
+            return;
+        };
+        self.queue_edit_pending = Some(PendingEdit {
+            at: Instant::now(),
+            current: queue
+                .currently_playing
+                .as_ref()
+                .map(|item| item.uri().to_string()),
+            rows: queue
+                .queue
+                .iter()
+                .take(last + 1)
+                .map(|item| item.uri().to_string())
+                .collect(),
+        });
+        self.queue_seq += 1;
+        self.queue_stale_retries = 0;
+        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        self.session_dirty = true;
+    }
+
+    /// Another device answered an edit of its queue.
+    fn receive_queue_edited(&mut self, result: Result<(), String>) {
+        if let Err(error) = result {
+            self.toast_error(
+                // Translators: {error} is an error message.
+                gettext(self.locale, "Couldn't change the queue: {error}")
+                    .replace("{error}", &error),
+            );
+            // Show what the device really plays.
+            self.queue_removed = None;
+            self.queue_edit_pending = None;
+        }
+        self.refresh_queue(true);
+    }
+
+    /// Moves a row of Next up. The built-in player can only take one out of
+    /// its place and queue it; another device takes its whole list back.
+    fn move_next_up(&mut self, from: usize, to: usize, queued: bool) {
+        let queued_len = self.queued_rows_len();
+        let connect = self.connect_queue_editable();
+        if !(connect || queued && self.queue_locally_reorderable()) {
+            return;
+        }
+        let Loadable::Loaded(queue) = &mut self.queue else {
+            return;
+        };
+        if from < queued_len || from >= queue.queue.len() || to > queue.queue.len() {
+            return;
+        }
+        let fits = if queued {
+            to <= queued_len
+        } else {
+            to >= queued_len
+        };
+        if !fits || (!queued && (to == from || to == from + 1)) {
+            return;
+        }
+        let item = queue.queue.remove(from);
+        let uri = item.uri().to_string();
+        let at = if to > from { to - 1 } else { to };
+        queue.queue.insert(at, item);
+        if queued {
+            let manual = at.min(self.manual_queue.len());
+            for addition in &mut self.pending_queue_adds {
+                if addition.manual_index >= manual {
+                    addition.manual_index += 1;
+                }
+            }
+            self.manual_queue.insert(manual, uri.clone());
+        }
+        if connect {
+            self.backend.edit_queue(QueueEdit::Move {
+                from,
+                uri,
+                to,
+                queued,
+            });
+        } else {
+            self.backend
+                .player(PlayerCommand::RemoveNextTrack { index: from, uri });
+            self.resync_local_queue();
+        }
+        self.queue_edited(from.max(at));
+    }
+
+    /// Takes the chosen rows out of the queue. The local engine drops a row
+    /// of Next up by its place; its queued songs are cleared and the rest
+    /// re-added. Another device gets its list back without them. A row whose
+    /// index no longer holds its song is left alone.
     fn remove_from_queue(&mut self, rows: Vec<(usize, String)>) {
-        if !self.queue_locally_reorderable() {
+        let local = self.queue_locally_reorderable();
+        if !self.queue_editable() {
             return;
         }
         let queued_len = self.queued_rows_len();
@@ -8900,23 +9017,34 @@ impl App {
         let mut indexes: Vec<usize> = rows
             .into_iter()
             .filter(|(index, uri)| {
-                *index < queued_len
-                    && queue
-                        .queue
-                        .get(*index)
-                        .is_some_and(|item| item.uri() == uri)
+                queue
+                    .queue
+                    .get(*index)
+                    .is_some_and(|item| item.uri() == uri)
             })
             .map(|(index, _)| index)
             .collect();
         indexes.sort_unstable();
         indexes.dedup();
         let mut removed = std::collections::HashSet::new();
+        let mut gone = Vec::new();
         // From the bottom up, so the rows still to go keep their indexes.
         for index in indexes.into_iter().rev() {
             let Loadable::Loaded(queue) = &mut self.queue else {
                 return;
             };
             let uri = queue.queue[index].uri().to_string();
+            if index >= queued_len {
+                queue.queue.remove(index);
+                if local {
+                    self.backend.player(PlayerCommand::RemoveNextTrack {
+                        index,
+                        uri: uri.clone(),
+                    });
+                }
+                gone.push((index, uri));
+                continue;
+            }
             // Copies of one song are interchangeable: the shown row's
             // occurrence among the queued rows is the same occurrence in
             // `manual_queue`, whatever order Spotify last reported.
@@ -8936,9 +9064,20 @@ impl App {
             };
             queue.queue.remove(index);
             self.remove_manual_queue_row(manual);
-            removed.insert(uri);
+            removed.insert(uri.clone());
+            gone.push((index, uri));
+        }
+        let Some((last, _)) = gone.first() else {
+            return;
+        };
+        let last = (last + 1).saturating_sub(gone.len());
+        if !local {
+            self.backend.edit_queue(QueueEdit::Remove { rows: gone });
+            self.queue_edited(last);
+            return;
         }
         if removed.is_empty() {
+            self.queue_edited(last);
             return;
         }
         if let Some((earlier, at)) = self.queue_removed.take()
@@ -8948,6 +9087,7 @@ impl App {
         }
         self.queue_removed = Some((removed, Instant::now()));
         self.resync_local_queue();
+        self.queue_edited(last);
     }
 
     /// Clears manually queued tracks while keeping the context's upcoming rows.
@@ -9173,6 +9313,20 @@ impl App {
                 .take(self.manual_queue.len())
                 .map(|item| item.uri())
                 .eq(self.manual_queue.iter().map(String::as_str))
+        {
+            return true;
+        }
+        // The rows an edit touched must read as it left them.
+        if let Some(pending) = &self.queue_edit_pending
+            && pending.at.elapsed() < PLAYBACK_HOLD
+            && fetched.currently_playing.as_ref().map(PlayableItem::uri)
+                == pending.current.as_deref()
+            && !fetched
+                .queue
+                .iter()
+                .take(pending.rows.len())
+                .map(PlayableItem::uri)
+                .eq(pending.rows.iter().map(String::as_str))
         {
             return true;
         }
@@ -10097,6 +10251,7 @@ impl App {
                     self.queue_shuffle_pending = None;
                     self.queue_reorder_pending = None;
                     self.queue_removed = None;
+                    self.queue_edit_pending = None;
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
@@ -15825,6 +15980,7 @@ impl App {
                     | Action::QueueMany { .. }
                     | Action::PlayNext { .. }
                     | Action::MoveInQueue { .. }
+                    | Action::MoveNextUp { .. }
                     | Action::InsertInQueue { .. }
                     | Action::RemoveFromQueue { .. }
                     | Action::ClearQueue
@@ -16223,10 +16379,17 @@ impl App {
                     self.apply(Action::InsertInQueue { items, position: 0 }, ctx);
                 }
             }
+            Action::MoveNextUp { from, to, queued } => self.move_next_up(from, to, queued),
+            Action::DismissSmartSong(uri) => self.dismiss_smart_song(&uri),
             Action::MoveInQueue { from, to } => {
-                if !self.queue_locally_reorderable() {
+                if !self.queue_editable() {
                     return;
                 }
+                let moved = self
+                    .queue
+                    .get()
+                    .and_then(|queue| queue.queue.get(from))
+                    .map(|item| item.uri().to_string());
                 let queued_len = self.queued_rows_len();
                 if from >= queued_len || to > queued_len || from == to || to == from + 1 {
                     return;
@@ -16250,7 +16413,17 @@ impl App {
                     self.show_manual_queue_order(queued_len);
                 }
                 self.session_dirty = true;
-                self.resync_local_queue();
+                if self.queue_locally_reorderable() {
+                    self.resync_local_queue();
+                } else if let Some(uri) = moved {
+                    self.backend.edit_queue(QueueEdit::Move {
+                        from,
+                        uri,
+                        to,
+                        queued: true,
+                    });
+                    self.queue_edited(queued_len.saturating_sub(1));
+                }
             }
             Action::RemoveFromQueue { rows } => self.remove_from_queue(rows),
             Action::InsertInQueue { items, position } => {
@@ -30476,13 +30649,10 @@ mod tests {
             write: None,
         }];
         let ctx = egui::Context::default();
-        // A Next up row, and an index that no longer holds its song, stay.
+        // An index that no longer holds its song stays.
         app.apply(
             Action::RemoveFromQueue {
-                rows: vec![
-                    (3, "spotify:track:ctx".into()),
-                    (0, "spotify:track:b".into()),
-                ],
+                rows: vec![(0, "spotify:track:b".into())],
             },
             &ctx,
         );
@@ -30552,8 +30722,190 @@ mod tests {
         assert_eq!(app.queued_rows_len(), 2);
     }
 
-    /// Another device's queue cannot be rewritten, so its rows stay rather
-    /// than vanish and come back with the next answer.
+    /// Soloist, or any other device, playing the queue of
+    /// `app_with_local_manual_queue` with the playback session connected.
+    fn app_with_connect_queue() -> App {
+        let mut app = app_with_local_manual_queue();
+        app.local.track = None;
+        app.local.playback = Playback::Stopped;
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                is_playing: true,
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.selected_device = Some("soloist".into());
+        app.queue = loaded_queue(
+            "spotify:track:playing",
+            &["a", "b", "c", "x", "y", "z"]
+                .map(|id| ["spotify:track:", id].concat())
+                .each_ref()
+                .map(String::as_str),
+        );
+        app.backend.set_offline(true);
+        assert!(app.connect_queue_editable());
+        app
+    }
+
+    fn row_names(app: &App) -> String {
+        let rows = queue_uris(app).1;
+        rows.iter()
+            .map(|uri| uri.trim_start_matches("spotify:track:"))
+            .collect()
+    }
+
+    #[test]
+    fn another_devices_queue_is_edited_over_connect() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect_queue();
+        app.apply(
+            Action::RemoveFromQueue {
+                rows: vec![(1, "spotify:track:b".into()), (3, "spotify:track:x".into())],
+            },
+            &ctx,
+        );
+        assert_eq!(row_names(&app), "acyz");
+        assert_eq!(app.queued_rows_len(), 2);
+        app.apply(
+            Action::MoveNextUp {
+                from: 3,
+                to: 2,
+                queued: false,
+            },
+            &ctx,
+        );
+        assert_eq!(row_names(&app), "aczy");
+        assert_eq!(app.queued_rows_len(), 2);
+        app.apply(
+            Action::MoveNextUp {
+                from: 3,
+                to: 0,
+                queued: true,
+            },
+            &ctx,
+        );
+        assert_eq!(row_names(&app), "yacz");
+        assert_eq!(app.queued_rows_len(), 3);
+        app.apply(Action::MoveInQueue { from: 0, to: 3 }, &ctx);
+        assert_eq!(row_names(&app), "acyz");
+        let y = "spotify:track:y".to_string();
+        assert_eq!(
+            app.backend.take_queue_edits(),
+            [
+                QueueEdit::Remove {
+                    rows: vec![(3, "spotify:track:x".into()), (1, "spotify:track:b".into())],
+                },
+                QueueEdit::Move {
+                    from: 3,
+                    uri: "spotify:track:z".into(),
+                    to: 2,
+                    queued: false
+                },
+                QueueEdit::Move {
+                    from: 3,
+                    uri: y.clone(),
+                    to: 0,
+                    queued: true
+                },
+                QueueEdit::Move {
+                    from: 0,
+                    uri: y,
+                    to: 3,
+                    queued: true
+                },
+            ]
+        );
+        assert!(app.backend.take_player_commands().is_empty());
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn an_answer_from_before_an_edit_does_not_undo_it() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect_queue();
+        let before = app.queue.get().unwrap().clone();
+        let rows = vec![(4, "spotify:track:y".to_string())];
+        app.apply(Action::RemoveFromQueue { rows }, &ctx);
+        assert_eq!(row_names(&app), "abcxz");
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(before.clone()),
+        });
+        assert_eq!(row_names(&app), "abcxz");
+        // The device refused: what it plays comes back.
+        app.receive_queue_edited(Err("no".into()));
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(before),
+        });
+        assert_eq!(row_names(&app), "abcxyz");
+        app.backend.shutdown();
+    }
+
+    /// The built-in player drops any row by its place, but can only queue
+    /// a context's song, not place it among the others.
+    #[test]
+    fn the_built_in_player_edits_next_up_as_far_as_it_can() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_local_manual_queue();
+        app.backend.take_player_commands();
+        let ctx_song = "spotify:track:ctx".to_string();
+        app.apply(
+            Action::MoveNextUp {
+                from: 3,
+                to: 4,
+                queued: false,
+            },
+            &ctx,
+        );
+        assert!(app.backend.take_player_commands().is_empty());
+        app.apply(
+            Action::MoveNextUp {
+                from: 3,
+                to: 1,
+                queued: true,
+            },
+            &ctx,
+        );
+        assert_eq!(app.manual_queue[1], ctx_song);
+        let commands = app.backend.take_player_commands();
+        assert_eq!(
+            commands[..2],
+            [
+                PlayerCommand::RemoveNextTrack {
+                    index: 3,
+                    uri: ctx_song
+                },
+                PlayerCommand::ClearQueue,
+            ]
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn a_planned_smart_song_can_be_dropped() {
+        let mut app = smart_app();
+        app.queue = loaded_queue("spotify:track:a", &["spotify:track:b", "spotify:track:c"]);
+        for id in ["new1", "new2"] {
+            app.saved.insert(format!("spotify:track:{id}"), false);
+        }
+        app.cycle_shuffle();
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1", "new2"]);
+        assert_eq!(next_up(&app), ["b", "+new1", "c"]);
+        app.apply(
+            Action::DismissSmartSong("spotify:track:new1".into()),
+            &egui::Context::default(),
+        );
+        assert_eq!(next_up(&app), ["b", "+new2", "c"]);
+        app.backend.shutdown();
+    }
+
+    /// Without the playback session another device's queue cannot be
+    /// edited, so its rows stay rather than vanish and come back.
     #[test]
     fn removing_from_another_devices_queue_changes_nothing() {
         let mut app = app_with_local_manual_queue();

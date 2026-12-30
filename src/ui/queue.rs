@@ -342,7 +342,15 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // remote queue, so without local playback active a song dropped from
     // elsewhere just appends, same as the "Add to queue" menu item.
     let reorderable = app.queue_locally_reorderable();
+    let editable = app.queue_editable();
+    let held = egui::DragAndDrop::payload::<DragTrack>(ui.ctx());
+    if editable && held.is_some() {
+        widgets::scroll_during_drag(ui);
+    }
+    // A row of the queue itself moves in its list, below.
+    let own_row = held.is_some_and(|held| held.from_queue);
     if !reorderable
+        && !(own_row && editable)
         && let Some(track) = queue_drop(ui, ui.clip_rect())
         // A row of the queue itself is queued already and cannot move
         // here, so appending it would only queue the song a second time.
@@ -493,9 +501,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             });
         });
         ui.add_space(4.0);
-        if reorderable && egui::DragAndDrop::has_payload_of_type::<DragTrack>(ui.ctx()) {
-            widgets::scroll_during_drag(ui);
-        }
+
         let gap = ui.spacing().item_spacing.y;
         // Calculate the nearest drop slot from fixed row height because
         // virtualized rows are not all available during drawing.
@@ -510,14 +516,19 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                 list_top + queued_len as f32 * (row_height + gap) + SECTION_GAP,
             ),
         );
-        let move_slot = reorderable
+        let move_slot = editable
             .then(|| {
                 let held = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())?;
-                // A queue row that carries no place to move from is a
-                // Next up row, or one picked up while another device was
-                // playing. It cannot move, and inserting it would queue a
-                // second copy of its song, so it gets no slot.
-                if held.from_queue && held.from.is_none() {
+                // A queue row that carries no place to move from was picked
+                // up while the queue could not be edited. Inserting it would
+                // queue a second copy of its song, so it gets no slot. Only
+                // the built-in player inserts a song from elsewhere.
+                let movable = if held.from_queue {
+                    held.from.is_some()
+                } else {
+                    reorderable
+                };
+                if !movable {
                     return None;
                 }
                 if !ui.rect_contains_pointer(section_rect) {
@@ -560,22 +571,19 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
                     Some((origin, from)) if origin == "queue" => {
                         let from = *from as usize;
                         let uri = track.items[0].uri();
-                        // Playback can advance mid-drag and shift queue
-                        // indices; trust the recorded one only if it still
-                        // names the dragged song, otherwise find where that
-                        // song actually sits now. Not there at all means it
-                        // left the queue, so there is nothing left to move.
-                        let from = if app.manual_queue.get(from).map(String::as_str) == Some(uri) {
-                            Some(from)
-                        } else {
-                            app.manual_queue.iter().position(|queued| queued == uri)
-                        };
-                        // A row dropped back on its own edges moves nothing.
-                        if let Some(from) = from
-                            && slot != from
-                            && slot != from + 1
-                        {
-                            app.actions.push(Action::MoveInQueue { from, to: slot });
+                        match dragged_row(app, from, uri) {
+                            Some(from) if from >= queued_len => {
+                                app.actions.push(Action::MoveNextUp {
+                                    from,
+                                    to: slot,
+                                    queued: true,
+                                });
+                            }
+                            // Dropped back on its own edges, it stays.
+                            Some(from) if slot != from && slot != from + 1 => {
+                                app.actions.push(Action::MoveInQueue { from, to: slot });
+                            }
+                            _ => {}
                         }
                     }
                     _ => {
@@ -589,9 +597,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
         }
         ui.add_space(SECTION_GAP);
     }
-    // With Playing next empty, the panel holds no drop target at all: every
-    // row on it belongs to Next up, which plays from the context and is never
-    // rewritten. The player bar's Queue button still takes the drop.
+    // Next up takes only its own rows, and only on a device whose list can be
+    // sent back whole: the built-in player cannot place a song among the
+    // context's. The player bar's Queue button takes any song.
     if queue_len > queued_len {
         theme::text(
             ui,
@@ -613,13 +621,58 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
             NextUp::Queued(at) => songs?.get(*at),
             NextUp::Planned(item) => Some(&**item),
         });
+        let list_top = ui.cursor().top();
+        let list = Rect::from_min_max(
+            egui::pos2(ui.clip_rect().left(), list_top),
+            egui::pos2(
+                ui.clip_rect().right(),
+                list_top + rows.len() as f32 * row_height + SECTION_GAP,
+            ),
+        );
+        let slot = next_up_slot(app, ui, list, row_height, rows.len(), queued_len);
         widgets::virtual_rows(ui, rows.len(), row_height, |ui, index| {
             let number = queued_len + index + 1;
+            let shift = ui.ctx().animate_value_with_time(
+                ui.scope_id().with(("next-up-shift", index)),
+                match slot {
+                    Some((slot, _)) if index < slot => -4.0,
+                    Some(_) => 4.0,
+                    None => 0.0,
+                },
+                crate::motion::seconds(ui.ctx(), 0.12),
+            );
             match &rows[index] {
-                NextUp::Queued(at) => queue_row(app, ui, *at, number, compact, 0.0),
-                NextUp::Planned(item) => planned_row(app, ui, item, number, compact),
+                NextUp::Queued(at) => queue_row(app, ui, *at, number, compact, shift),
+                NextUp::Planned(item) => planned_row(app, ui, item, number, compact, shift),
             }
         });
+        if let Some((slot, from)) = slot {
+            ui.painter().hline(
+                ui.max_rect().x_range().shrink(8.0),
+                list_top + slot as f32 * row_height,
+                egui::Stroke::new(2.0, palette.accent),
+            );
+            if ui.input(|input| input.pointer.button_released(egui::PointerButton::Primary))
+                && egui::DragAndDrop::take_payload::<DragTrack>(ui.ctx()).is_some()
+            {
+                // Smart shuffle's planned songs are not in the queue: the
+                // row goes before the next one that is.
+                let to = rows[slot..]
+                    .iter()
+                    .find_map(|row| match row {
+                        NextUp::Queued(at) => Some(*at),
+                        NextUp::Planned(_) => None,
+                    })
+                    .unwrap_or(queue_len);
+                if to != from && to != from + 1 {
+                    app.actions.push(Action::MoveNextUp {
+                        from,
+                        to,
+                        queued: false,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -773,6 +826,42 @@ fn warm_queue_covers(
     });
 }
 
+/// Where the row picked up at `from` with the song `uri` is now. Songs that
+/// started meanwhile move it up; one no longer near there left the queue.
+fn dragged_row(app: &App, from: usize, uri: &str) -> Option<usize> {
+    let rows = &app.queue.get()?.queue;
+    (0..rows.len())
+        .filter(|at| rows[*at].uri() == uri && *at <= from && from - *at <= 3)
+        .max()
+}
+
+/// The slot of Next up a held row of it would land in, and that row.
+fn next_up_slot(
+    app: &App,
+    ui: &egui::Ui,
+    list: Rect,
+    row_height: f32,
+    rows: usize,
+    queued_len: usize,
+) -> Option<(usize, usize)> {
+    if !app.connect_queue_editable() || !ui.rect_contains_pointer(list) {
+        return None;
+    }
+    let held = egui::DragAndDrop::payload::<DragTrack>(ui.ctx())?;
+    let (origin, from) = held.from.as_ref()?;
+    if origin != "queue" {
+        return None;
+    }
+    let from =
+        dragged_row(app, *from as usize, held.items[0].uri()).filter(|from| *from >= queued_len)?;
+    let pos = ui
+        .ctx()
+        .pointer_latest_pos()
+        .filter(|pos| list.contains(*pos))?;
+    let slot = ((pos.y - list.top()) / row_height).round() as usize;
+    Some((slot.min(rows), from))
+}
+
 /// A new song smart shuffle will queue when its turn comes. It is not in the
 /// player's queue yet, so playing it from here queues it instead of replacing
 /// the list that plays.
@@ -782,10 +871,12 @@ fn planned_row(
     item: &PlayableItem,
     number: usize,
     compact: bool,
+    shift: f32,
 ) {
-    let top = ui.cursor().left_top();
+    let top = ui.cursor().left_top() + egui::vec2(0.0, shift);
     let earlier = app.actions.len();
     let context = RowContext::Uris(Arc::from([item.uri().to_string()]));
+    app.drawing_planned_row = true;
     widgets::track_row(
         ui,
         app,
@@ -803,13 +894,14 @@ fn planned_row(
             show_plays: false,
             compact,
             thin: false,
-            shift: 0.0,
+            shift,
             picked: false,
             picked_songs: &[],
             picked_positions: &[],
             position: None,
         },
     );
+    app.drawing_planned_row = false;
     for action in &mut app.actions[earlier..] {
         if matches!(action, Action::PlayFromRow { .. }) {
             *action = Action::AddToQueue {

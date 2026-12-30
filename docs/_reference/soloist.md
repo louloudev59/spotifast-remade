@@ -252,11 +252,14 @@ them for later reads, so every queued song shows its title, artist and
 length. Without that session, the unnamed songs show as they arrive.
 
 Soloist exposes queue additions and reads, but no public command to remove,
-reorder, clear or insert at the front of its queue. Those editing controls
-remain available with the built-in player. Spotifast does not pretend to
-edit a Soloist queue by replacing the playing playlist. Spotify's Connect
-queue-write mechanisms may offer a future route, but have not been verified
-for Soloist's queue identities and concurrent updates.
+reorder, clear or insert at the front of its queue. While the separate
+librespot session is connected, Spotifast removes and moves rows the way
+Spotify's own apps do: it takes the list Spotify last pushed, edits it and
+sends it to the playing device as a Connect `set_queue` command
+(`src/connect_queue.rs`). Edits go one at a time, each once the device has
+published the one before. If the device refuses or does not apply an edit,
+Spotifast says so and shows the queue it really plays. **Clear queue** and
+**Play next** remain limited to the built-in player.
 
 On Linux with PipeWire, Spotifast routes its own Soloist process through a
 private audio input, using Soloist's documented `--pipewire-device` option.

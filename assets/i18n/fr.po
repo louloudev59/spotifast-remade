@@ -871,6 +871,11 @@ msgid "Spotifast is up to date"
 msgstr "Spotifast est à jour"
 
 #. Translators: {error} is an error message.
+#: src/app.rs
+msgid "Couldn't change the queue: {error}"
+msgstr "Impossible de modifier la file d’attente : {error}"
+
+#. Translators: {error} is an error message.
 #: src/app.rs:3985
 #, rust-format
 msgid "Couldn't check for updates: {error}"
