@@ -209,6 +209,18 @@ When you start a song from a sorted playlist or Liked Songs, it appears in
 the player bar straight away while playback connects. Sorting changes the
 order you hear without rearranging the playlist saved on Spotify.
 
+**Local files** in the sidebar lists every song in your local files folder,
+whether or not a playlist has it. Choose the folder there or in Settings, and
+use **Refresh** after adding songs: it restarts playback on this computer so
+the player finds them. While Soloist is on, local files play on the built-in
+player and Spotify's songs on Soloist. A list that mixes both plays all of
+it, shuffled or in order: playback passes from one player to the other with a
+short pause in between.
+
+**Edit details** in a local file's menu changes the title, artist and cover
+Spotifast shows for it. The file itself is not rewritten, because playlists
+find it by its tags.
+
 Local songs show readable titles, artists, and albums, including spaces and
 accented characters. Names saved in older playlist caches are corrected
 automatically when the cache is read.
@@ -222,7 +234,7 @@ When Spotify leaves playability unknown, a song in an owned or followed
 playlist is also dimmed if its title, artist credit or positive duration is
 missing. You can still try to play it.
 
-Sorted and filtered views omit unavailable songs and local files from playback.
+Sorted and filtered views omit unavailable songs, and local files missing from your folder, from playback.
 The rows stay visible, and selecting a repeated song starts that occurrence. Filtering a playlist or Liked Songs plays only the matching songs,
 including repeated entries. Play is disabled when the view has no playable
 songs; it never falls back to the unfiltered playlist in that case. Clearing

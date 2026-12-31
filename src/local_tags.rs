@@ -90,7 +90,12 @@ fn embedded(path: &Path) -> Embedded {
 
 /// The picture embedded in the local file at `path`, as the image file's
 /// own bytes.
+///
+/// A picture given to a local file is an image file of its own.
 pub fn picture(path: &Path) -> Option<Vec<u8>> {
+    if path.extension().is_some_and(|extension| extension == "jpg") {
+        return std::fs::read(path).ok();
+    }
     embedded(path).picture
 }
 

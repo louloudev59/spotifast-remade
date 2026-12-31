@@ -132,6 +132,10 @@ fn go_to(locale: Locale) -> Vec<(String, Page)> {
         (gettext(locale, "Artists").into_owned(), Page::Artists),
         (gettext(locale, "Podcasts").into_owned(), Page::Podcasts),
         (
+            gettext(locale, "Local files").into_owned(),
+            Page::LocalFiles,
+        ),
+        (
             super::stats::say(locale, "Statistics", "Statistiques").to_owned(),
             Page::Stats,
         ),
@@ -682,6 +686,7 @@ mod tests {
                 "Albums",
                 "Artists",
                 "Podcasts",
+                "Local files",
                 "Statistics"
             ]
         );

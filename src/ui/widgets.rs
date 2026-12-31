@@ -1386,6 +1386,22 @@ fn item_menu_at(
     ) {
         app.actions.push(Action::ToggleSaved(uri.clone()));
     }
+    // A local file's title, artist and cover are the listener's to change.
+    if app.local_file(&uri).is_some()
+        && menu_item(
+            ui,
+            &palette,
+            Some(Icon::Pencil),
+            &gettext(locale, "Edit details"),
+        )
+    {
+        app.actions.push(Action::ShowDialog(Dialog::EditLocalFile {
+            title: label.clone(),
+            artist: item.subtitle(),
+            cover: Default::default(),
+            uri: uri.clone(),
+        }));
+    }
     // Removal names the row's song and position, so it stays available on
     // a sorted or filtered view. Moves are positional, so they stay on the unsorted
     // context only, where screen positions match server positions.

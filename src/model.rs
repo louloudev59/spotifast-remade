@@ -139,6 +139,8 @@ pub enum Page {
     Queue,
     /// Listening statistics, from stats.fm.
     Stats,
+    /// Every song in the local files folder.
+    LocalFiles,
     Settings,
 }
 
@@ -162,6 +164,7 @@ impl Page {
             Page::Radio(seed) => format!("radio:{seed}"),
             Page::Queue => "queue".into(),
             Page::Stats => "stats".into(),
+            Page::LocalFiles => "local-files".into(),
             Page::Settings => "settings".into(),
         }
     }
@@ -179,6 +182,7 @@ impl Page {
             "episodes" => Page::Episodes,
             "queue" => Page::Queue,
             "stats" => Page::Stats,
+            "local-files" => Page::LocalFiles,
             "settings" => Page::Settings,
             other => {
                 let (kind, id) = other.split_once(':')?;
@@ -1272,6 +1276,13 @@ pub enum Dialog {
         /// left untouched on save unless the switch is used.
         public: Option<bool>,
     },
+    /// The title, artist and cover shown for a local file.
+    EditLocalFile {
+        uri: String,
+        title: String,
+        artist: String,
+        cover: crate::playlist_cover::Draft,
+    },
     ConfirmDeletePlaylist {
         id: String,
         name: String,
@@ -1677,6 +1688,16 @@ pub enum Action {
     ChooseLocalFilesFolder,
     /// Stop playing local files.
     ForgetLocalFilesFolder,
+    /// Shows a local file's song under this title and artist, with this
+    /// cover; `None` keeps the one it has.
+    EditLocalFile {
+        uri: String,
+        title: String,
+        artist: String,
+        cover: Option<crate::playlist_cover::Cover>,
+    },
+    /// Shows a local file by its own tags again.
+    ResetLocalFile(String),
     OpenLocalFilesFolder,
     /// Pick a different skin each time the mini player opens.
     SetRandomSkin(bool),

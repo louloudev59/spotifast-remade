@@ -1630,7 +1630,11 @@ impl Backend {
             return;
         }
         let selected = rfd::AsyncFileDialog::new()
-            .set_title("Choose playlist cover")
+            .set_title(if id.starts_with("spotify:local:") {
+                "Choose cover"
+            } else {
+                "Choose playlist cover"
+            })
             .add_filter("JPEG or PNG image", &["jpg", "jpeg", "png"])
             .pick_file();
         self.send(Command::ChoosePlaylistCover {

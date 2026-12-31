@@ -68,7 +68,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 }
                 Dialog::CreatePlaylist { .. } => create_playlist(app, ui),
-                Dialog::EditPlaylist { .. } => edit_playlist(app, ui),
+  Dialog::EditPlaylist { .. } => edit_playlist(app, ui),
+         Dialog::EditLocalFile { .. } => edit_local_file(app, ui),
                 Dialog::ConfirmDeletePlaylist { id, name, owned } => {
                     theme::text(
                         ui,
@@ -451,6 +452,148 @@ fn create_playlist(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
+}
+
+/// The title, artist and cover shown for a local file.
+fn edit_local_file(app: &mut App, ui: &mut egui::Ui) {
+    use super::stats::say;
+    let palette = app.palette;
+    let locale = app.locale;
+    let Some(Dialog::EditLocalFile { uri, .. }) = &app.dialog else {
+        return;
+    };
+    let current_cover = app.local_art(uri);
+    let edited = app.local_edit(uri).is_some();
+    let Some(Dialog::EditLocalFile {
+        uri,
+        title,
+        artist,
+        cover,
+    }) = &mut app.dialog
+    else {
+        return;
+    };
+    theme::text(
+        ui,
+        gettext(locale, "Edit details"),
+        theme::bold(20.0),
+        palette.text,
+    );
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        let shown = match &cover.selection {
+            Some(selected) => {
+                ui.ctx()
+                    .include_bytes(selected.uri.clone(), selected.jpeg.clone());
+                Some(selected.uri.clone())
+            }
+            None => current_cover,
+        };
+        if let Some(shown) = shown {
+            ui.add(
+                egui::Image::new(shown)
+                    .texture_options(crate::images::COVER_TEXTURE)
+                    .fit_to_exact_size(egui::vec2(72.0, 72.0))
+                    .alt_text(say(locale, "Cover", "Pochette")),
+            );
+        }
+        if cover.request.is_some() {
+            theme::spinner(ui, 18.0, palette.accent);
+        } else if theme::pill_button(ui, &palette, &gettext(locale, "Change cover"), false)
+            .clicked()
+        {
+            app.actions.push(Action::ChoosePlaylistCover(uri.clone()));
+        }
+    });
+    if let Some(error) = &cover.error {
+        ui.add(egui::Label::new(egui::RichText::new(error).color(palette.text)).wrap());
+    }
+    ui.add_space(10.0);
+    for (id, label, value, focus) in [
+        (
+            "edit-local-title",
+            say(locale, "Title", "Titre"),
+            title,
+            true,
+        ),
+        (
+            "edit-local-artist",
+            say(locale, "Artist", "Artiste"),
+            artist,
+            false,
+        ),
+    ] {
+        theme::text(ui, label, theme::medium(13.0), palette.secondary);
+        text_field(ui, &palette, locale, id, value, label, focus);
+        ui.add_space(10.0);
+    }
+    ui.add(
+        egui::Label::new(
+     egui::RichText::new(say(
+  locale,
+         "Shown in Spotifast only. The file stays as it is, so your playlists keep finding it.",
+         "Visible dans Spotifast seulement. Le fichier ne change pas, tes playlists le retrouvent toujours.",
+     ))
+     .font(theme::regular(13.0))
+     .color(palette.secondary),
+        )
+        .wrap(),
+    );
+    ui.add_space(16.0);
+    let uri = uri.clone();
+    let Some((title, artist, picture, choosing)) = local_fields(&app.dialog) else {
+        return;
+    };
+    buttons(ui, |ui| {
+        if ui
+            .add_enabled_ui(!choosing && !title.trim().is_empty(), |ui| {
+                theme::pill_button(ui, &palette, &gettext(locale, "Save"), true)
+            })
+            .inner
+            .clicked()
+        {
+            app.actions.push(Action::EditLocalFile {
+                uri: uri.clone(),
+                title,
+                artist,
+                cover: picture,
+            });
+        }
+        if theme::pill_button(ui, &palette, &gettext(locale, "Cancel"), false).clicked() {
+            app.actions.push(Action::CloseDialog);
+        }
+        if edited
+            && theme::pill_button(
+                ui,
+                &palette,
+                say(locale, "Use the file's own", "Rétablir l'original"),
+                false,
+            )
+            .clicked()
+        {
+            app.actions.push(Action::ResetLocalFile(uri.clone()));
+        }
+    });
+}
+
+type LocalFields = (String, String, Option<crate::playlist_cover::Cover>, bool);
+
+fn local_fields(dialog: &Option<Dialog>) -> Option<LocalFields> {
+    let Some(Dialog::EditLocalFile {
+        title,
+        artist,
+        cover,
+        ..
+    }) = dialog
+    else {
+        return None;
+    };
+    Some((
+        title.clone(),
+        artist.clone(),
+        cover.selection.clone(),
+        cover.request.is_some(),
+    ))
 }
 
 fn edit_playlist(app: &mut App, ui: &mut egui::Ui) {

@@ -641,8 +641,11 @@ pub fn remember_table_items(
     generation: u64,
     items_revision: u64,
     user_names_revision: u64,
-    items: Vec<TableItem>,
+    mut items: Vec<TableItem>,
 ) -> Arc<Vec<TableItem>> {
+    for (item, _, _) in &mut items {
+        app.dress_local(item);
+    }
     let items = Arc::new(items);
     app.table_rows.insert(
         page.clone(),
@@ -3017,13 +3020,16 @@ pub(crate) fn playlist_cached_table_items(
         .then_some(cache.playlist_raw_count)
     });
     if let Some(start) = append_from {
-        let (new_rows, new_positions, new_duration) = playlist_rows(
+        let (mut new_rows, new_positions, new_duration) = playlist_rows(
             &list.items[start..],
             start,
             owner_id,
             owner_name,
             &app.user_names,
         );
+        for (item, _, _) in &mut new_rows {
+            app.dress_local(item);
+        }
         if let Some(cache) = app.table_rows.get_mut(&key)
             && let Some(positions) = cache.playlist_positions.as_mut()
             && let Some(rows) = Arc::get_mut(&mut cache.items)
@@ -3140,6 +3146,129 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
             can_load_more: false,
             filter: "",
             items_revision: app.home.top_songs_generation,
+            plays_shown_rows: false,
+        },
+    );
+}
+
+/// Every song in the local files folder, whether or not a playlist lists it.
+pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
+    use super::stats::say;
+    let palette = app.palette;
+    let locale = app.locale;
+    let has_folder = app.settings.local_files_folder().is_some();
+    ui.add_space(12.0);
+    theme::text(
+        ui,
+        gettext(locale, "Local files"),
+        theme::bold(30.0),
+        palette.text,
+    );
+    ui.add_space(4.0);
+    theme::text(
+        ui,
+        super::settings::local_files_detail(app),
+        theme::regular(13.5),
+        palette.secondary,
+    );
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let choose = gettext(locale, "Choose folder");
+        if theme::pill_button(ui, &palette, &choose, !has_folder).clicked() {
+            app.actions.push(Action::ChooseLocalFilesFolder);
+        }
+        if has_folder {
+            let refresh = say(locale, "Refresh", "Actualiser");
+            if theme::pill_button(ui, &palette, refresh, false).clicked() {
+                app.actions.push(Action::Reload(Page::LocalFiles));
+            }
+        }
+    });
+    ui.add_space(12.0);
+    if app.settings.soloist_enabled && !app.local_ready {
+        // Soloist cannot play local files; only the built-in player can.
+        theme::text(
+            ui,
+            say(
+                locale,
+                "Local files play on the built-in player, next to Soloist. Connect it to hear them.",
+                "Les fichiers locaux passent par le lecteur intégré, à côté de Soloist. Connecte-le pour les écouter.",
+            ),
+            theme::regular(13.5),
+            palette.text,
+        );
+        ui.add_space(6.0);
+        let switch = say(
+            locale,
+            "Connect the built-in player",
+            "Connecter le lecteur intégré",
+        );
+        if theme::pill_button(ui, &palette, switch, true).clicked() {
+            app.actions.push(Action::EnablePlayback);
+        }
+        ui.add_space(12.0);
+    }
+    if !has_folder {
+        return;
+    }
+    let Some((_, files)) = app.local_files.clone() else {
+        widgets::skeleton_rows(ui, &palette, locale, 10);
+        return;
+    };
+    if files.is_empty() {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Music,
+            say(locale, "No songs found", "Aucun son trouvé"),
+            say(
+                locale,
+                "This folder holds no MP3, MP4, M4P or FLAC file.",
+                "Ce dossier ne contient aucun fichier MP3, MP4, M4P ou FLAC.",
+            ),
+        );
+        return;
+    }
+    let generation = app.local_files_generation;
+    let names = app.user_names_revision;
+    let page = Page::LocalFiles;
+    let items = match table_items_hit(app, &page, generation, generation, names) {
+        Some(items) => items,
+        None => {
+            let rows = files
+                .tracks()
+                .into_iter()
+                .map(|track| (track, None, None))
+                .collect();
+            remember_table_items(app, page.clone(), generation, generation, names, rows)
+        }
+    };
+    let uris: Arc<[String]> = items
+        .iter()
+        .map(|(item, _, _)| item.uri().to_string())
+        .collect::<Vec<_>>()
+        .into();
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            row_offset: 0,
+            pagination: None,
+            context: RowContext::Uris(uris),
+            editable_playlist_name: None,
+            show_album: true,
+            show_cover: true,
+            show_added: false,
+            show_added_by: false,
+            show_plays: false,
+            page,
+            loading: false,
+            error: None,
+            can_load_more: false,
+            filter: "",
+            items_revision: generation,
             plays_shown_rows: false,
         },
     );

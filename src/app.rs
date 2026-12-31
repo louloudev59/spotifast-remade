@@ -788,6 +788,14 @@ pub struct App {
     pub local_device_id: Option<String>,
     /// Ignore the previous local song until a Connect transfer reports its track.
     local_transfer_sequence: Option<u64>,
+    /// When a Spotify song was handed to Soloist while the built-in player
+    /// still held a local file: that file no longer decides the target.
+    local_handoff: Option<Instant>,
+    /// The playing list of Spotify songs and local files, shared between
+    /// Soloist and the built-in player.
+    mix: Option<player_mix::Mix>,
+    /// The playlist, song and row count last looked at for local files.
+    mix_checked: Option<(String, String, usize)>,
     /// The device playback is moving to, until Spotify answers or something
     /// else is chosen.
     transferring_to: Option<String>,
@@ -1194,6 +1202,11 @@ pub struct App {
     played_row: Option<PlayedRow>,
     /// The songs found in the local files folder; `None` until it is read.
     pub local_files: Option<(std::path::PathBuf, std::sync::Arc<LocalFiles>)>,
+    /// Counts the scans of the local files folder, so the Local files page
+    /// makes its rows again when one arrives.
+    pub local_files_generation: u64,
+    /// What the listener changed about them.
+    local_edits: crate::local_edits::LocalEdits,
     /// Requested shuffle mode, applied to every context until changed.
     shuffle_wanted: bool,
     /// New songs mixed into the shuffled ones.
@@ -1577,6 +1590,7 @@ fn link_recording(
 
 impl App {
     pub fn new(waker: &Waker, dirs: AppDirs, mut settings: Settings, options: AppOptions) -> Self {
+        let local_edits = crate::local_edits::LocalEdits::load(dirs.local_edits_dir());
         let milkdrop_backdrop = settings.lyrics_milkdrop;
         // The legacy password file has no endpoint of its own. Keep the old
         // settings beside it until migration binds that password in the store.
@@ -1733,6 +1747,9 @@ impl App {
             user: None,
             local_device_id: None,
             local_transfer_sequence: None,
+            local_handoff: None,
+            mix: None,
+            mix_checked: None,
             transferring_to: None,
             switch_retry: None,
             soloist_handback: false,
@@ -1967,6 +1984,8 @@ impl App {
             intent_track: None,
             played_row: None,
             local_files: None,
+            local_files_generation: 0,
+            local_edits,
             shuffle_wanted: session.shuffle_on,
             smart_shuffle: smart_shuffle::SmartShuffle::restored(session.smart_shuffle),
             repeat_wanted: RepeatMode::from_api(&session.repeat),
@@ -2498,7 +2517,7 @@ impl App {
 
     /// Where playback commands go: this computer's player or a remote device.
     pub fn target(&self) -> Target {
-        if self.local_ready && self.local.is_active() {
+        if self.local_ready && self.local.is_active() && !self.handing_to_soloist() {
             return Target::Local;
         }
         if let Some(selected) = &self.selected_device
@@ -2932,16 +2951,32 @@ impl App {
         if let Some(now) = &self.frame_now {
             return Some(now.clone());
         }
-        self.requested_track_preview()
-            .or_else(|| self.now_playing_live())
-            .or_else(|| self.resume_preview())
+        self.current_playing()
     }
 
-    fn refresh_frame_now(&mut self) {
+    fn current_playing(&self) -> Option<NowPlaying> {
         let mut now = self
             .requested_track_preview()
             .or_else(|| self.now_playing_live())
-            .or_else(|| self.resume_preview());
+            .or_else(|| self.resume_preview())?;
+        if let Some(edit) = self.local_edit(&now.uri) {
+            if let Some(title) = &edit.title {
+                now.title.clone_from(title);
+            }
+            if let Some(artists) = edit.artists() {
+                now.subtitle.clone_from(&artists[0].name);
+                now.artists = artists;
+            }
+        }
+        if let Some(mix) = self.mix.as_ref().filter(|_| !now.resuming) {
+            now.shuffle = mix.shuffle;
+            now.repeat = mix.repeat;
+        }
+        Some(now)
+    }
+
+    fn refresh_frame_now(&mut self) {
+        let mut now = self.current_playing();
         match &mut now {
             Some(now) => self.ease_remote_clock(now),
             None => self.shown_clock = None,
@@ -3042,7 +3077,9 @@ impl App {
 
     /// What a device is actually playing, here or elsewhere.
     fn now_playing_live(&self) -> Option<NowPlaying> {
-        if self.local.is_active() && self.local_transfer_sequence != Some(self.local.track_sequence)
+        if self.local.is_active()
+            && !self.handing_to_soloist()
+            && self.local_transfer_sequence != Some(self.local.track_sequence)
         {
             let track = self.local.track.as_ref()?;
             // The cache answers by the Spotify track id, the URI's last
@@ -3703,6 +3740,7 @@ impl App {
                     // A scan of a folder since replaced says nothing now.
                     if self.settings.local_files_folder().as_ref() == Some(&folder) {
                         self.local_files = Some((folder, uris));
+                        self.local_files_generation += 1;
                     }
                 }
                 Event::PlaylistCoverChosen {
@@ -4352,6 +4390,7 @@ impl App {
                 self.local_device_id = None;
                 self.local_playback = LocalPlayback::Unavailable;
                 self.remote = None;
+                self.mix = None;
                 self.drop_held_requests();
                 self.rootlist.clear();
                 self.rootlist_cache = None;
@@ -4693,7 +4732,7 @@ impl App {
                     self.refresh_queue(true);
                 }
             }
-            Page::Settings | Page::Stats => {}
+            Page::Settings | Page::Stats | Page::LocalFiles => {}
         }
     }
 
@@ -4829,7 +4868,9 @@ impl App {
                 || match page {
                     Page::Playlist(id) => self.playlist_pages.contains_key(id),
                     Page::Album(id) => self.album_pages.contains_key(id),
-                    Page::LikedSongs | Page::TopSongs | Page::NewReleases => true,
+                    Page::LikedSongs | Page::TopSongs | Page::NewReleases | Page::LocalFiles => {
+                        true
+                    }
                     _ => false,
                 }
         });
@@ -4869,6 +4910,9 @@ impl App {
     }
 
     fn handle_local(&mut self, state: LocalState) {
+        if !state.is_active() {
+            self.local_handoff = None;
+        }
         if self
             .local_transfer_sequence
             .is_some_and(|sequence| sequence != state.track_sequence)
@@ -4884,6 +4928,7 @@ impl App {
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
         let reconnected = state.connected && !self.local.connected;
         if state.shuffle != self.local.shuffle
+            && self.mix.is_none()
             && self
                 .shuffle_set_at
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
@@ -4965,6 +5010,7 @@ impl App {
                 ..LoadSpec::default()
             }));
         }
+        let run_over = self.mix_run_stopped(&self.local, &state);
         // Another device may have taken over while the last poll still
         // names this one.
         if self.local.is_active() && !state.is_active() {
@@ -4984,6 +5030,9 @@ impl App {
         }
         if track_changed {
             self.on_now_playing_changed();
+        }
+        if run_over {
+            self.mix_run_over();
         }
         if reconnected {
             self.replay_queued_play();
@@ -5342,6 +5391,7 @@ impl App {
             self.play_request(request, false);
             return;
         }
+        self.mix_song_changed(&now.uri);
         let same_uri = self.last_now_playing_uri.as_deref() == Some(now.uri.as_str());
         let new_occurrence =
             now.local && self.last_now_playing_sequence != self.local.track_sequence;
@@ -5761,6 +5811,7 @@ impl App {
                 }
             }
             self.smart_shuffle_tick(ctx);
+            self.mix_tick();
             if let Some(due) = self.queue_recheck_at {
                 if Instant::now() >= due {
                     self.queue_recheck_at = None;
@@ -7646,7 +7697,7 @@ impl App {
                     self.load_new_release_page(false);
                 }
             }
-            Page::Search | Page::Stats => {}
+            Page::Search | Page::Stats | Page::LocalFiles => {}
             Page::LikedSongs => {
                 self.ensure_liked_songs();
                 // An artist's page may have left a sorted list half loaded.
@@ -8700,6 +8751,13 @@ impl App {
                 self.radio_pages.remove(seed);
             }
             Page::Stats => self.change_stats(crate::stats::Change::Refresh),
+            // The player reads the folder only when it starts, so a new scan
+            // alone would list songs it cannot play yet.
+            Page::LocalFiles => {
+                if let Some(folder) = self.settings.local_files_folder() {
+                    self.set_local_files_folder(Some(folder));
+                }
+            }
             Page::Queue => self.queue = Loadable::NotLoaded,
             _ => {}
         }
@@ -8742,6 +8800,9 @@ impl App {
             // remembered one; a fetch could only replace it with less.
             return;
         }
+        if self.mix_show_queue() {
+            return;
+        }
         if self.queue.is_loading() && !force {
             return;
         }
@@ -8766,6 +8827,9 @@ impl App {
             return;
         }
         self.resume_load = None;
+        if self.mix_play_row(index, &uri) {
+            return;
+        }
         if self.resume_only() {
             // Nothing is playing anywhere, so there is no live queue to
             // consume: play the shown rows as a plain list.
@@ -8899,7 +8963,7 @@ impl App {
 
     /// Whether rows can be taken out of the queue or moved in it.
     pub fn queue_editable(&self) -> bool {
-        self.queue_locally_reorderable() || self.connect_queue_editable()
+        self.mix.is_some() || self.queue_locally_reorderable() || self.connect_queue_editable()
     }
 
     /// Whether the queue row at `index` can be taken out or picked up.
@@ -8986,7 +9050,9 @@ impl App {
             }
             self.manual_queue.insert(manual, uri.clone());
         }
-        if connect {
+        if self.mix_adopt_queue() {
+            // The order kept here is all there is to change.
+        } else if connect {
             self.backend.edit_queue(QueueEdit::Move {
                 from,
                 uri,
@@ -9036,7 +9102,7 @@ impl App {
             let uri = queue.queue[index].uri().to_string();
             if index >= queued_len {
                 queue.queue.remove(index);
-                if local {
+                if local && self.mix.is_none() {
                     self.backend.player(PlayerCommand::RemoveNextTrack {
                         index,
                         uri: uri.clone(),
@@ -9071,6 +9137,10 @@ impl App {
             return;
         };
         let last = (last + 1).saturating_sub(gone.len());
+        if self.mix_adopt_queue() {
+            self.session_dirty = true;
+            return;
+        }
         if !local {
             self.backend.edit_queue(QueueEdit::Remove { rows: gone });
             self.queue_edited(last);
@@ -9135,7 +9205,9 @@ impl App {
         if !cleared.is_empty() {
             self.queue_cleared = Some((cleared, Instant::now()));
         }
-        self.backend.player(PlayerCommand::ClearQueue);
+        if !self.mix_adopt_queue() {
+            self.backend.player(PlayerCommand::ClearQueue);
+        }
         // Refresh to remove queued tracks added by another client.
         self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         self.toast(gettext(self.locale, "Queue cleared"));
@@ -9665,9 +9737,16 @@ impl App {
         request: u64,
         result: Result<Option<crate::playlist_cover::Cover>, String>,
     ) {
-        if let Some(Dialog::EditPlaylist {
-            id: current, cover, ..
-        }) = &mut self.dialog
+        if let Some(
+            Dialog::EditPlaylist {
+                id: current, cover, ..
+            }
+            | Dialog::EditLocalFile {
+                uri: current,
+                cover,
+                ..
+            },
+        ) = &mut self.dialog
             && current == id
             && cover.request == Some(request)
         {
@@ -10166,6 +10245,7 @@ impl App {
                                 .as_ref()
                                 .map(|remote| remote.state.shuffle_state),
                         ) && previous != current
+                            && self.mix.is_none()
                             && self
                                 .shuffle_set_at
                                 .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
@@ -10252,6 +10332,11 @@ impl App {
                     self.queue_reorder_pending = None;
                     self.queue_removed = None;
                     self.queue_edit_pending = None;
+                }
+                if let Ok(fetched) = &mut result {
+                    for row in &mut fetched.queue {
+                        self.dress_local(row);
+                    }
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
@@ -13058,6 +13143,156 @@ impl App {
             && matches!(self.auth, AuthStatus::Starting | AuthStatus::Connecting))
     }
 
+    /// Whether a Spotify song just went to Soloist while the built-in player
+    /// has yet to let go of its local file. It ends by itself, so a play
+    /// Soloist never took leaves the local file in control again.
+    fn handing_to_soloist(&self) -> bool {
+        self.local_handoff
+            .is_some_and(|at| at.elapsed() < LOCAL_HANDOFF)
+    }
+
+    /// The song `request` starts at, when it is known.
+    fn starting_uri(&self, request: &PlayRequest) -> Option<String> {
+        if let Some(uri) = &request.offset_uri {
+            return Some(uri.clone());
+        }
+        if request.uris.is_empty() {
+            let context = request.context_uri.as_deref()?;
+            return self.playlist_track_at(context, request.offset_position?);
+        }
+        let index = request.offset_position.unwrap_or(0) as usize;
+        request.uris.get(index).cloned()
+    }
+
+    /// With Soloist on, each player gets what it can play: the built-in
+    /// player the local files, Soloist everything else. Returns the request
+    /// still to start, or `None` once a local file has been started here.
+    fn route_between_players(
+        &mut self,
+        request: PlayRequest,
+        shuffle: bool,
+    ) -> Option<PlayRequest> {
+        if self.soloist_device_id.is_none() {
+            return Some(request);
+        }
+        let here = matches!(self.target(), Target::Local);
+        let starting = self
+            .starting_uri(&request)
+            .filter(|uri| uri.starts_with(LOCAL_URI_PREFIX));
+        let Some(starting) = starting else {
+            if here {
+                self.hand_to_soloist();
+            }
+            return Some(without_local_files(request));
+        };
+        // Another device was chosen, or the built-in player is not there.
+        if !self.local_ready || !(here || self.targets_own_soloist()) {
+            return Some(request);
+        }
+        if !self.local.connected {
+            self.set_play_pending(vec![starting]);
+            self.queued_play = Some(request);
+            return None;
+        }
+        let uris = self.local_files_of(&request, &starting);
+        let index = uris.iter().position(|uri| *uri == starting).unwrap_or(0);
+        self.assumed_context = Some(AssumedContext {
+            uri: String::new(),
+            shuffle: shuffle.then_some(true),
+            at: Instant::now(),
+        });
+        self.play_files_here(uris, index, request.position_ms, None, self.local_repeat());
+        if shuffle {
+            self.backend.player(PlayerCommand::Shuffle(true));
+        }
+        None
+    }
+
+    /// Playback on this computer goes to Soloist from here on.
+    fn hand_to_soloist(&mut self) {
+        self.local_transfer_sequence = None;
+        self.local_handoff = self.local.is_active().then(Instant::now);
+        self.selected_device = self.soloist_device_id.clone();
+    }
+
+    /// Plays local files on the built-in player, taking over from Soloist.
+    fn play_files_here(
+        &mut self,
+        uris: Vec<String>,
+        index: usize,
+        position_ms: u32,
+        shuffle: Option<bool>,
+        repeat: RepeatMode,
+    ) {
+        let Some(starting) = uris.get(index).cloned() else {
+            return;
+        };
+        let local_device = self.local_device_id.clone();
+        self.note_playback_choice(local_device.as_deref());
+        self.local_handoff = None;
+        self.selected_device = None;
+        self.transferring_to = None;
+        self.queued_play = None;
+        self.intent_track = None;
+        if !self.local.is_active() {
+            self.local_transfer_sequence = Some(self.local.track_sequence);
+        }
+        // What Soloist last reported, or is about to, is not what plays now.
+        let soloist_reported = self
+            .remote
+            .as_ref()
+            .and_then(|remote| remote.state.device.as_ref())
+            .and_then(|device| device.id.as_deref())
+            == self.soloist_device_id.as_deref();
+        if soloist_reported {
+            self.remote = None;
+            self.remote_poll_seq += 1;
+            self.remote_poll_pending = false;
+        }
+        self.set_play_pending(vec![starting]);
+        self.mark_queue_start(Target::Local);
+        let mut play = PlayRequest::tracks(uris).starting_at_index(index as u32);
+        play.position_ms = position_ms;
+        let mut load = local_load(&play, false);
+        load.shuffle = shuffle;
+        load.repeat = Some(repeat);
+        // No autoplay after the last file: its songs would be Spotify's.
+        self.local_list = None;
+        self.backend.player(PlayerCommand::Load(load));
+        self.optimistic_playing = Some((true, Instant::now()));
+    }
+
+    /// The local files `request` lists that the folder holds, in order, for
+    /// the built-in player to play from `starting` on.
+    fn local_files_of(&self, request: &PlayRequest, starting: &str) -> Vec<String> {
+        let listed: Vec<String> = if request.uris.is_empty() {
+            request
+                .context_uri
+                .as_deref()
+                .and_then(|uri| uri.strip_prefix("spotify:playlist:"))
+                .and_then(|id| self.playlist_pages.get(id))
+                .map(|page| {
+                    page.items
+                        .items
+                        .iter()
+                        .filter_map(|row| Some(row.playable()?.uri().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            request.uris.clone()
+        };
+        let files: Vec<String> = listed
+            .into_iter()
+            .filter(|uri| self.local_file(uri).is_some())
+            .collect();
+        if files.iter().any(|uri| uri == starting) {
+            files
+        } else {
+            vec![starting.to_string()]
+        }
+    }
+
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
         self.soloist_handback = false;
         // Whatever starts now replaces a play still waiting for Liked Songs,
@@ -13106,6 +13341,22 @@ impl App {
                 (request.offset_uri, request.offset_position) = self.playlist_start(id);
             }
         }
+        self.mix = None;
+        self.mix_checked = None;
+        if self.start_mix(&request, shuffle) {
+            if let Some(context) = &request.context_uri {
+                self.note_recent_context(context);
+            }
+            return;
+        }
+        let Some(request) = self.route_between_players(request, shuffle) else {
+            return;
+        };
+        self.start_routed(request, shuffle);
+    }
+
+    /// Sends a play to the player or device it is for.
+    fn start_routed(&mut self, request: PlayRequest, shuffle: bool) {
         let mut keys: Vec<String> = Vec::new();
         if let Some(context) = &request.context_uri {
             keys.push(context.clone());
@@ -14179,6 +14430,9 @@ impl App {
         if let Some(assumed) = &mut self.assumed_context {
             assumed.shuffle = Some(shuffle);
         }
+        if self.mix_set_shuffle(shuffle) {
+            return;
+        }
         self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         self.note_shuffle_pending();
         match self.target() {
@@ -14261,6 +14515,7 @@ impl App {
     }
 
     fn set_repeat(&mut self, mode: RepeatMode) {
+        let sent = self.mix_set_repeat(mode).unwrap_or(mode);
         // Next up leaves Spotify's padding out only with Repeat off.
         self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         match self.target() {
@@ -14268,7 +14523,7 @@ impl App {
                 self.local.repeat = mode;
                 self.repeat_wanted = mode;
                 self.session_dirty = true;
-                self.backend.player(PlayerCommand::Repeat(mode));
+                self.backend.player(PlayerCommand::Repeat(sent));
             }
             Target::Remote(device_id) => {
                 let unanswered = self
@@ -14288,7 +14543,7 @@ impl App {
                     position_ms: 0,
                     percent: 0,
                     flag: false,
-                    repeat: mode.api_name().to_string(),
+                    repeat: sent.api_name().to_string(),
                 });
             }
         }
@@ -14909,7 +15164,9 @@ impl App {
             .replace("{count}", &count.to_string())
             .replace("{name}", &label),
         );
-        if self.local.is_active() && self.target() == Target::Local {
+        if self.mix_adopt_queue() {
+            // The songs just shown play in the mix's own order.
+        } else if self.local.is_active() && self.target() == Target::Local {
             for uri in uris {
                 self.backend.player(PlayerCommand::AddToQueue(uri));
             }
@@ -14962,6 +15219,9 @@ impl App {
     /// current order. A move or positional insert clears the queue and
     /// re-adds every song.
     fn resync_local_queue(&mut self) {
+        if self.mix_adopt_queue() {
+            return;
+        }
         self.backend.player(PlayerCommand::ClearQueue);
         for uri in self.manual_queue.clone() {
             if engine_queues(&uri) {
@@ -14992,6 +15252,9 @@ impl App {
             // Translators: {name} is a song, episode, album, or playlist name.
             self.toast(gettext(self.locale, "{name} added to queue").replace("{name}", &label));
         }
+        if self.mix_adopt_queue() {
+            return;
+        }
         // Queue tracks, episodes and local files directly on the active
         // local engine. Other targets and item types use the Web API.
         if engine_queues(&uri) && self.queue_locally_reorderable() {
@@ -15003,7 +15266,8 @@ impl App {
     }
 
     fn show_queued_song(&mut self, uri: &str, label: &str) {
-        let item = self.optimistic_queue_item(uri, label);
+        let mut item = self.optimistic_queue_item(uri, label);
+        self.dress_local(&mut item);
         self.pending_queue_adds.push(PendingQueueAdd {
             item: item.clone(),
             at: Instant::now(),
@@ -15356,7 +15620,8 @@ impl App {
     /// subscribers can play is never queued: Spotify refuses its audio key.
     pub fn can_queue(&self, uri: &str) -> bool {
         (!uri.starts_with(LOCAL_URI_PREFIX)
-            || (self.queue_locally_reorderable() && self.local_file(uri).is_some()))
+            || ((self.mix.is_some() || self.queue_locally_reorderable())
+                && self.local_file(uri).is_some()))
             && !self.is_subscriber_only(uri)
     }
 
@@ -15369,10 +15634,87 @@ impl App {
         files.get(uri)
     }
 
+    /// What the listener changed about the local file `uri`.
+    pub fn local_edit(&self, uri: &str) -> Option<&crate::local_edits::Edit> {
+        self.local_edits.get(self.local_file(uri)?)
+    }
+
+    /// Shows a local file's row the way the listener renamed it.
+    pub fn dress_local(&self, item: &mut PlayableItem) {
+        if let Some(edit) = self.local_edit(item.uri()) {
+            edit.dress(item);
+        }
+    }
+
+    /// Keeps the title and artist typed for a local file and its new cover,
+    /// or, with no names, goes back to the file's own tags.
+    fn edit_local_file(
+        &mut self,
+        uri: &str,
+        names: Option<(String, String)>,
+        cover: Option<&crate::playlist_cover::Cover>,
+    ) {
+        let Some(file) = self.local_file(uri).map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let tagged = self.tagged_local_item(uri);
+        let edit = names
+            .map(|(title, artist)| {
+                let kept = self.local_edits.get(&file).cloned().unwrap_or_default();
+                // Only what differs from the file's own tags is an edit.
+                let changed = |typed: String, own: String| {
+                    let typed = typed.trim().to_owned();
+                    (!typed.is_empty() && typed != own).then_some(typed)
+                };
+                crate::local_edits::Edit {
+                    title: changed(title, tagged.name().to_owned()),
+                    artist: changed(artist, tagged.subtitle()),
+                    cover: kept.cover,
+                }
+            })
+            .unwrap_or_default();
+        if let Err(error) =
+            self.local_edits
+                .set(&file, edit, cover.map(|cover| cover.jpeg.as_ref()))
+        {
+            self.toast_error(
+                // Translators: {error} is an error message.
+                gettext(self.locale, "Couldn't save: {error}")
+                    .replace("{error}", &error.to_string()),
+            );
+            return;
+        }
+        self.dialog = None;
+        let mut shown = tagged;
+        self.dress_local(&mut shown);
+        if let Loadable::Loaded(queue) = &mut self.queue {
+            for row in queue.currently_playing.iter_mut().chain(&mut queue.queue) {
+                if row.uri() == uri {
+                    row.clone_from(&shown);
+                }
+            }
+        }
+        self.mix_redress(uri, &shown);
+        self.table_rows.clear();
+        self.local_files_generation += 1;
+    }
+
+    /// A local file's song as its own tags name it.
+    pub fn tagged_local_item(&self, uri: &str) -> PlayableItem {
+        librespot_core::SpotifyUri::from_uri(uri)
+            .ok()
+            .and_then(|id| crate::session_reads::local_track(&id, uri.to_owned()))
+            .unwrap_or_else(|| self.optimistic_queue_item(uri, ""))
+    }
+
     /// The cover embedded in the local file `uri` plays from, unless it
     /// was read and holds none (#1001).
     pub fn local_art(&self, uri: &str) -> Option<String> {
-        let url = crate::local_tags::art_url(self.local_file(uri)?);
+        let file = self.local_file(uri)?;
+        let url = match self.local_edits.cover(file) {
+            Some(cover) => crate::local_tags::art_url(&cover),
+            None => crate::local_tags::art_url(file),
+        };
         (!self.backend.art().is_coverless(&url)).then_some(url)
     }
 
@@ -16221,6 +16563,9 @@ impl App {
                     let request = PlayRequest::tracks(uris).starting_at_index(index);
                     self.play_request(request, false);
                     self.played_row = played;
+                    if let Some(mix) = &mut self.mix {
+                        mix.context.clone_from(&context_uri);
+                    }
                     self.note_recent_context(&context_uri);
                     self.assumed_context = Some(AssumedContext {
                         uri: context_uri,
@@ -16262,6 +16607,9 @@ impl App {
                 // Move the queue head to the playing row immediately. Do not
                 // pop when there is no active playback target.
                 let target = self.target();
+                if self.mix_next() {
+                    return;
+                }
                 if !matches!(target, Target::Remote(None)) || self.remote_fresh().is_some() {
                     self.pop_queue_head();
                 }
@@ -16294,6 +16642,9 @@ impl App {
                     }
                 }
                 self.resume_load = None;
+                if self.mix_previous() {
+                    return;
+                }
                 let previous = self.local_previous();
                 // A quick Next then Previous must also discard Next's marker.
                 // A press past the start of the history keeps the song an
@@ -16413,7 +16764,7 @@ impl App {
                     self.show_manual_queue_order(queued_len);
                 }
                 self.session_dirty = true;
-                if self.queue_locally_reorderable() {
+                if self.mix.is_some() || self.queue_locally_reorderable() {
                     self.resync_local_queue();
                 } else if let Some(uri) = moved {
                     self.backend.edit_queue(QueueEdit::Move {
@@ -16666,9 +17017,16 @@ impl App {
                 if self.cover_uploads.contains_key(&id) {
                     return;
                 }
-                if let Some(Dialog::EditPlaylist {
-                    id: current, cover, ..
-                }) = &mut self.dialog
+                if let Some(
+                    Dialog::EditPlaylist {
+                        id: current, cover, ..
+                    }
+                    | Dialog::EditLocalFile {
+                        uri: current,
+                        cover,
+                        ..
+                    },
+                ) = &mut self.dialog
                     && *current == id
                     && cover.request.is_none()
                     && cover.uploading.is_none()
@@ -16725,6 +17083,13 @@ impl App {
                     });
                 }
             }
+            Action::EditLocalFile {
+                uri,
+                title,
+                artist,
+                cover,
+            } => self.edit_local_file(&uri, Some((title, artist)), cover.as_ref()),
+            Action::ResetLocalFile(uri) => self.edit_local_file(&uri, None, None),
             Action::ShowDialog(mut dialog) => {
                 if let Dialog::EditPlaylist { id, cover, .. } = &mut dialog
                     && let Some(request) = self.cover_uploads.get(id)
@@ -18591,10 +18956,13 @@ impl App {
             )),
             _ => None,
         };
-        [playing, pending, polling, timers, pushed, soloist, timer]
-            .into_iter()
-            .flatten()
-            .min()
+        let mix = self.mix_wait();
+        [
+            playing, pending, polling, timers, pushed, soloist, timer, mix,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// The earliest of the timers `tick` runs on its own, rather than on a
@@ -19429,6 +19797,27 @@ fn increase_playlist_total(playlist: &mut Playlist, added: u32) {
 
 const LOCAL_URI_PREFIX: &str = "spotify:local:";
 
+/// How long a local file still held by the built-in player is ignored after
+/// a Spotify song went to Soloist.
+const LOCAL_HANDOFF: Duration = Duration::from_secs(10);
+
+/// `request` without the local files in its list, which Spotify refuses,
+/// still starting at the same song.
+fn without_local_files(mut request: PlayRequest) -> PlayRequest {
+    let local = |uri: &String| uri.starts_with(LOCAL_URI_PREFIX);
+    if let Some(position) = request.offset_position {
+        let before = request
+            .uris
+            .iter()
+            .take(position as usize)
+            .filter(|uri| local(uri))
+            .count();
+        request.offset_position = Some(position - before as u32);
+    }
+    request.uris.retain(|uri| !local(uri));
+    request
+}
+
 /// Whether the local engine's own queue takes `uri`: a track, an episode or
 /// a local file, which librespot plays from the local files folder.
 fn engine_queues(uri: &str) -> bool {
@@ -19462,6 +19851,20 @@ impl LocalFiles {
 
     pub fn is_empty(&self) -> bool {
         self.exact.is_empty()
+    }
+
+    /// Every song in the folder as a row, by title.
+    pub fn tracks(&self) -> Vec<PlayableItem> {
+        let mut tracks: Vec<PlayableItem> = self
+            .exact
+            .keys()
+            .filter_map(|uri| {
+                let id = librespot_core::SpotifyUri::from_uri(uri).ok()?;
+                crate::session_reads::local_track(&id, uri.clone())
+            })
+            .collect();
+        tracks.sort_by_cached_key(|track| (track.name().to_lowercase(), track.uri().to_owned()));
+        tracks
     }
 }
 
@@ -19965,6 +20368,7 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
     }
 }
 
+mod player_mix;
 mod radio;
 mod smart_shuffle;
 pub use smart_shuffle::NextUp;
@@ -32424,6 +32828,263 @@ mod tests {
         }
     }
 
+    /// A playlist Soloist already plays shuffled gains its local files once
+    /// its rows are known, and edits to the queue change what comes next
+    /// without either player's own queue being touched.
+    #[test]
+    fn a_shuffled_playlist_on_soloist_gains_its_local_files() {
+        const FILE: &str = "spotify:local:Artist:Album:File:100";
+        let (ctx, mut app) = listening_on_soloist("soloist-mix-joins");
+        app.local_ready = true;
+        app.local_device_id = Some("built-in".into());
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        app.local_files = Some((
+            "/music".into(),
+            Arc::new(LocalFiles::from(HashMap::from([(
+                local_file_key(FILE),
+                "/music/file.mp3".into(),
+            )]))),
+        ));
+        let track = |uri: &str| {
+            PlayableItem::Track(crate::api::models::Track {
+                uri: uri.into(),
+                duration_ms: 90_000,
+                is_local: uri == FILE,
+                ..Default::default()
+            })
+        };
+        let mut page = crate::model::PlaylistPage::default();
+        page.items.items = [
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            FILE,
+        ]
+        .into_iter()
+        .map(|uri| PlaylistItem {
+            item: Some(track(uri)),
+            ..Default::default()
+        })
+        .collect();
+        page.items.total = Some(4);
+        page.items.loaded_once = true;
+        app.playlist_pages.insert("mixed".into(), page);
+        app.shuffle_wanted = true;
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("own".into()),
+                    ..Default::default()
+                }),
+                is_playing: true,
+                progress_ms: Some(1_000),
+                item: Some(track("spotify:track:b")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:mixed".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.mix_tick();
+        let upcoming = |app: &App| -> Vec<String> {
+            let queue = app.queue.get().unwrap();
+            queue.queue.iter().map(|row| row.uri().to_owned()).collect()
+        };
+        let mut all = upcoming(&app);
+        all.sort();
+        assert_eq!(all, [FILE, "spotify:track:a", "spotify:track:c"]);
+
+        app.backend.take_player_commands();
+        let row = upcoming(&app)
+            .iter()
+            .position(|uri| uri == "spotify:track:a")
+            .unwrap();
+        app.apply(
+            Action::RemoveFromQueue {
+                rows: vec![(row, "spotify:track:a".into())],
+            },
+            &ctx,
+        );
+        assert!(!upcoming(&app).contains(&"spotify:track:a".to_string()));
+        app.apply(Action::SetShuffle(false), &ctx);
+        app.apply(
+            Action::AddToQueue {
+                uri: FILE.into(),
+                label: "File".into(),
+            },
+            &ctx,
+        );
+        assert_eq!(upcoming(&app)[0], FILE, "a queued file comes first");
+        assert!(app.backend.take_player_commands().is_empty());
+
+        // The queued file plays as soon as Next asks for it.
+        app.apply(Action::Next, &ctx);
+        let commands = app.backend.take_player_commands();
+        assert!(
+            matches!(commands.first(), Some(PlayerCommand::Load(load)) if load.uris == [FILE]),
+            "{commands:?}"
+        );
+        assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// With Soloist on, a local file plays on the built-in player and a
+    /// Spotify song on Soloist, even while a local file still plays.
+    #[test]
+    fn soloist_and_the_built_in_player_share_local_files_and_songs() {
+        const ONE: &str = "spotify:local:Artist:Album:One:100";
+        const TWO: &str = "spotify:local:Artist:Album:Two:200";
+        const SONG: &str = "spotify:track:song";
+        let (ctx, mut app) = listening_on_soloist("soloist-shares-local-files");
+        app.local_ready = true;
+        app.local_device_id = Some("built-in".into());
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        app.local_files = Some((
+            "/music".into(),
+            Arc::new(LocalFiles::from(HashMap::from([
+                (local_file_key(ONE), "/music/one.mp3".into()),
+                (local_file_key(TWO), "/music/two.mp3".into()),
+            ]))),
+        ));
+        app.backend.take_player_commands();
+        app.backend.take_remote_play_requests();
+        let mixed = vec![ONE.to_string(), SONG.to_string(), TWO.to_string()];
+
+        let play = |app: &mut App, index| {
+            app.apply(
+                Action::PlayUris {
+                    uris: mixed.clone(),
+                    index,
+                },
+                &ctx,
+            );
+        };
+        let file = |uri: &str, sequence| LocalState {
+            connected: true,
+            track: Some(crate::player::LocalTrack {
+                uri: uri.into(),
+                duration_ms: 100_000,
+                ..Default::default()
+            }),
+            ..local_playing(sequence)
+        };
+        let loaded = |app: &mut App| -> Vec<String> {
+            app.backend
+                .take_player_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    PlayerCommand::Load(load) => Some(load.uris),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+        let sent = |app: &mut App| -> Vec<String> {
+            app.backend
+                .take_remote_play_requests()
+                .into_iter()
+                .filter_map(|request| match request {
+                    ApiRequest::Remote {
+                        play: Some(play), ..
+                    } => Some(play.uris),
+                    _ => None,
+                })
+                .flatten()
+                .collect()
+        };
+
+        play(&mut app, 0);
+        assert_eq!(loaded(&mut app), [ONE], "only what this player can play");
+        assert!(sent(&mut app).is_empty());
+        app.handle_local(file(ONE, 1));
+        assert_eq!(app.target(), Target::Local);
+        let shown: Vec<_> = app
+            .queue
+            .get()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|row| row.uri().to_owned())
+            .collect();
+        assert_eq!(shown, [SONG, TWO], "the queue shows both kinds");
+
+        // The file ends: Soloist plays the song, then the next file follows.
+        app.mix_tick();
+        assert!(sent(&mut app).is_empty(), "not before the file ends");
+        app.local.position_ms = 99_990;
+        app.mix_tick();
+        assert_eq!(sent(&mut app), [SONG]);
+        assert!(app.targets_own_soloist());
+        app.handle_local(LocalState {
+            connected: true,
+            ..Default::default()
+        });
+        assert!(app.local_handoff.is_none());
+        assert!(app.targets_own_soloist());
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("own".into()),
+                    ..Default::default()
+                }),
+                is_playing: true,
+                progress_ms: Some(1_000),
+                item: Some(PlayableItem::Track(crate::api::models::Track {
+                    uri: SONG.into(),
+                    duration_ms: 90_000,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.on_now_playing_changed();
+        loaded(&mut app);
+        app.mix_tick();
+        assert!(loaded(&mut app).is_empty());
+        app.remote.as_mut().unwrap().state.progress_ms = Some(89_900);
+        app.mix_tick();
+        assert_eq!(loaded(&mut app), [TWO]);
+        app.handle_local(file(TWO, 2));
+        assert_eq!(app.target(), Target::Local);
+
+        // Shuffled, every song of both kinds plays once before the end.
+        app.shuffle_wanted = true;
+        play(&mut app, 1);
+        assert_eq!(sent(&mut app), [SONG]);
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("own".into()),
+                    ..Default::default()
+                }),
+                is_playing: true,
+                progress_ms: Some(1_000),
+                item: Some(PlayableItem::Track(crate::api::models::Track {
+                    uri: SONG.into(),
+                    duration_ms: 90_000,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.on_now_playing_changed();
+        app.mix_tick();
+        app.apply(Action::Next, &ctx);
+        let next = loaded(&mut app);
+        assert!(next.contains(&ONE.to_string()) && next.contains(&TWO.to_string()));
+        app.backend.shutdown();
+    }
+
     /// The engine can still hold a song after a phone has taken over.
     #[test]
     fn binding_soloist_leaves_a_phone_s_song_alone_while_the_engine_holds_a_song() {
@@ -44055,6 +44716,43 @@ mod tests {
         assert!(app.local_files.is_none());
         app.handle_backend_events(vec![Event::LocalFiles { folder, uris }]);
         assert!(app.row_playable(&held));
+        // The Local files page lists the song with its readable title, and
+        // the accepted scan alone counted.
+        assert_eq!(app.local_files_generation, 1);
+        let listed = app.local_files.as_ref().unwrap().1.tracks();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name(), "A Song");
+        assert!(app.row_playable(&listed[0]));
+        assert_eq!(
+            Page::decode(&Page::LocalFiles.encode()),
+            Some(Page::LocalFiles)
+        );
+        // Renamed, the row, the queue and the player bar say so, and the song
+        // keeps the address playlists know it by.
+        let uri = listed[0].uri().to_owned();
+        app.dialog = Some(Dialog::EditLocalFile {
+            uri: uri.clone(),
+            title: String::new(),
+            artist: String::new(),
+            cover: Default::default(),
+        });
+        let ctx = egui::Context::default();
+        app.apply(
+            Action::EditLocalFile {
+                uri: uri.clone(),
+                title: " New title ".into(),
+                artist: "New artist".into(),
+                cover: None,
+            },
+            &ctx,
+        );
+        assert!(app.dialog.is_none());
+        let mut row = listed[0].clone();
+        app.dress_local(&mut row);
+        assert_eq!((row.name(), row.uri()), ("New title", uri.as_str()));
+        assert_eq!(row.subtitle(), "New artist");
+        app.apply(Action::ResetLocalFile(uri.clone()), &ctx);
+        assert!(app.local_edit(&uri).is_none());
         // Only the player's own lookup, empty here, can take another spelling.
         assert!(!app.row_playable(&spelled));
         assert!(!app.row_playable(&missing));

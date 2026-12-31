@@ -164,6 +164,11 @@ impl AppDirs {
     }
 
     /// Every listen made here, a file a month. See [`crate::listens`].
+    /// Titles, artists and covers given to local files.
+    pub fn local_edits_dir(&self) -> PathBuf {
+        self.state.join("local-edits")
+    }
+
     pub fn listens_dir(&self) -> PathBuf {
         self.state.join("listens")
     }
