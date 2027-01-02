@@ -6413,6 +6413,86 @@ async fn save_over_session(
     }
 }
 
+/// Answers a library change, a saved-state check or a playlist addition that
+/// includes a `spotify:local:` file over the playback session: the Web API
+/// refuses the whole request for one such URI. Gives any other request back.
+async fn local_file_request(
+    api: &ApiGateway,
+    engine: Option<&Engine>,
+    request: ApiRequest,
+) -> Result<ApiResponse, Box<ApiRequest>> {
+    let has_local = match &request {
+        ApiRequest::SetSaved { uris, .. }
+        | ApiRequest::Contains { uris }
+        | ApiRequest::AddToPlaylist { uris, .. } => {
+            uris.iter().any(|uri| uri.starts_with("spotify:local:"))
+        }
+        _ => false,
+    };
+    if !has_local {
+        return Err(Box::new(request));
+    }
+    let failed = |message: String| ApiError::Status { status: 0, message };
+    let session = |needs: &str| playback_session(api, engine).map_err(|_| failed(needs.into()));
+    const TIMED_OUT: &str = "Spotify took too long to answer. Check and try again.";
+    Ok(match request {
+        ApiRequest::SetSaved { uris, saved } => {
+            let mut done = 0;
+            let result = match session(
+                "Liking a local file needs local playback. Try again when connected.",
+            ) {
+                Ok(session) => {
+                    let now = jiff::Timestamp::now().as_second();
+                    let write = session_reads::set_saved(session, &uris, saved, now, &mut done);
+                    match tokio::time::timeout(LIBRARY_SESSION_TIMEOUT, write).await {
+                        Ok(result) => result.map_err(|error| failed(format!("{error:#}"))),
+                        Err(_) => Err(failed(TIMED_OUT.into())),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            ApiResponse::SavedChanged {
+                uris,
+                saved,
+                done,
+                result,
+            }
+        }
+        ApiRequest::Contains { uris } => {
+            let refusal = failed("The saved state of a local file needs local playback.".into());
+            let result = contains_over_session(api, engine, &uris, refusal).await;
+            ApiResponse::Contains { uris, result }
+        }
+        ApiRequest::AddToPlaylist {
+            playlist_id,
+            playlist_name,
+            uris,
+            position,
+        } => {
+            let result = match session(
+                "Adding a local file to a playlist needs local playback. Try again when connected.",
+            ) {
+                Ok(session) => {
+                    let write =
+                        session_reads::add_playlist_rows(session, &playlist_id, &uris, position);
+                    match tokio::time::timeout(LIBRARY_SESSION_TIMEOUT, write).await {
+                        Ok(result) => result.map_err(|error| failed(format!("{error:#}"))),
+                        Err(_) => Err(failed(TIMED_OUT.into())),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            ApiResponse::PlaylistItemsChanged {
+                result,
+                id: playlist_id,
+                message: format!("Added to {playlist_name}"),
+                added: true,
+            }
+        }
+        request => return Err(Box::new(request)),
+    })
+}
+
 /// Reads which items are saved through the playback session.
 async fn contains_over_session(
     api: &ApiGateway,
@@ -6643,6 +6723,10 @@ async fn handle(
             Vec::new(),
         );
     }
+    let request = match local_file_request(api, engine, request).await {
+        Ok(response) => return (response, Vec::new()),
+        Err(request) => *request,
+    };
     // A duplicate check reads the whole list before the add it guards can
     // start. The session reads the list's URIs a thousand rows at a time;
     // the Web API pages fifty rows with every field, dozens of requests in a
@@ -11142,6 +11226,53 @@ mod session_tests {
             }
         ));
         assert!(expired.is_empty());
+    }
+
+    /// The Web API refuses `spotify:local:` URIs, so a request with one never
+    /// reaches it: without a session the answer says what is missing.
+    #[tokio::test]
+    async fn local_file_changes_never_reach_the_web_api() {
+        let api = ApiGateway::new(
+            crate::http::plain_client(),
+            Arc::new(NetActivity::default()),
+        );
+        let uris = vec![
+            "spotify:track:a".to_string(),
+            "spotify:local:::jos:116".to_string(),
+        ];
+        let liked = ApiRequest::SetSaved {
+            uris: uris.clone(),
+            saved: true,
+        };
+        let Ok(ApiResponse::SavedChanged {
+            done: 0,
+            result: Err(error),
+            ..
+        }) = local_file_request(&api, None, liked).await
+        else {
+            panic!("a like without a session is refused");
+        };
+        assert!(error.to_string().contains("needs local playback"));
+        let added = ApiRequest::AddToPlaylist {
+            playlist_id: "edit".into(),
+            playlist_name: "Edit".into(),
+            uris,
+            position: None,
+        };
+        let Ok(ApiResponse::PlaylistItemsChanged {
+            added: true,
+            result: Err(error),
+            ..
+        }) = local_file_request(&api, None, added).await
+        else {
+            panic!("an addition without a session is refused");
+        };
+        assert!(error.to_string().contains("needs local playback"));
+        let catalogue = ApiRequest::SetSaved {
+            uris: vec!["spotify:track:a".into()],
+            saved: true,
+        };
+        assert!(local_file_request(&api, None, catalogue).await.is_err());
     }
 
     /// Related artists are read over the session first, and a session error

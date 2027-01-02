@@ -104,6 +104,10 @@ clients. Spotifast uses its session for:
   service Spotify's own clients edit, so other copies keep their place and
   dates and local files can be removed. Without local playback it refuses the
   removal instead of failing or taking every copy.
+- **Liking local files and adding them to playlists.** The Web API rejects
+  `spotify:local:` URIs here too, so a like or an addition that includes a
+  local file goes to the collection or playlist service Spotify's own clients
+  use. Without local playback it is refused with that reason.
 - **Lyrics** when Spotify has them.
 - **Artist popular tracks.** The account's market-specific ranking and batched
   track details, with the Web API as fallback when the session cannot

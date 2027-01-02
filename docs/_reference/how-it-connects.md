@@ -1040,6 +1040,16 @@ changed since. The request is sent once, never retried, and has a 20-second
 deadline. A row that is no longer
 in the playlist removes nothing; the playlist reloads and shows the error.
 
+## Liking and adding local files
+
+The Web API also rejects `spotify:local:` URIs in library changes, saved-state
+checks and playlist additions. A request that includes one goes over the
+playback session of the same account instead, whole, so a mixed selection keeps
+its order. Likes use `/collection/v2/write` and `/collection/v2/contains`. An
+addition reads the playlist's revision and sends one
+`/playlist/v2/playlist/{id}/changes` request based on it, never retried.
+Requests have a 20-second deadline.
+
 ## Optional Soloist player
 
 [Soloist setup](/soloist/) describes the optional Spotify-owned player.

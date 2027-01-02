@@ -3741,6 +3741,7 @@ impl App {
                     if self.settings.local_files_folder().as_ref() == Some(&folder) {
                         self.local_files = Some((folder, uris));
                         self.local_files_generation += 1;
+                        self.request_local_saved();
                     }
                 }
                 Event::PlaylistCoverChosen {
@@ -4426,6 +4427,9 @@ impl App {
                     self.load_made_for_you(false);
                 }
                 if became_ready {
+                    self.saved_pending
+                        .retain(|uri| !uri.starts_with(LOCAL_URI_PREFIX));
+                    self.request_local_saved();
                     self.reread_playlists_over_session();
                     let artists: Vec<_> = self
                         .artist_pages
@@ -7697,7 +7701,8 @@ impl App {
                     self.load_new_release_page(false);
                 }
             }
-            Page::Search | Page::Stats | Page::LocalFiles => {}
+            Page::Search | Page::Stats => {}
+            Page::LocalFiles => self.request_local_saved(),
             Page::LikedSongs => {
                 self.ensure_liked_songs();
                 // An artist's page may have left a sorted list half loaded.
@@ -9706,13 +9711,22 @@ impl App {
         }
     }
 
+    /// Asks which of `uris` are saved. Local files are asked apart from the
+    /// rest, since only the playback session can answer for them.
     pub fn request_contains(&mut self, uris: Vec<String>) {
+        let (local, catalogue): (Vec<String>, Vec<String>) = uris
+            .into_iter()
+            .partition(|uri| uri.starts_with(LOCAL_URI_PREFIX));
+        self.request_contains_batches(catalogue);
+        if self.local_ready {
+            self.request_contains_batches(local);
+        }
+    }
+
+    fn request_contains_batches(&mut self, uris: Vec<String>) {
         let mut batch = Vec::new();
         for uri in uris {
-            if uri.is_empty()
-                || self.saved.contains_key(&uri)
-                || self.saved_pending.contains(&uri)
-                || uri.starts_with("spotify:local")
+            if uri.is_empty() || self.saved.contains_key(&uri) || self.saved_pending.contains(&uri)
             {
                 continue;
             }
@@ -9727,6 +9741,35 @@ impl App {
         if !batch.is_empty() {
             self.backend.api(ApiRequest::Contains { uris: batch });
         }
+    }
+
+    /// Asks which local files on screen or playing are liked.
+    fn request_local_saved(&mut self) {
+        if !self.local_ready {
+            return;
+        }
+        let mut uris: Vec<String> = self.now_playing().map(|now| now.uri).into_iter().collect();
+        match self.page() {
+            Page::LocalFiles => {
+                if let Some((_, files)) = &self.local_files {
+                    uris.extend(files.exact.keys().cloned());
+                }
+            }
+            Page::Playlist(id) => {
+                if let Some(page) = self.playlist_pages.get(id) {
+                    uris.extend(
+                        page.items
+                            .items
+                            .iter()
+                            .filter_map(PlaylistItem::playable)
+                            .map(|item| item.uri().to_string()),
+                    );
+                }
+            }
+            _ => {}
+        }
+        uris.retain(|uri| uri.starts_with(LOCAL_URI_PREFIX));
+        self.request_contains(uris);
     }
 
     // ---- api responses -------------------------------------------------------
@@ -11512,8 +11555,10 @@ impl App {
                             current_uris.first().and_then(|uri| util::uri_kind(uri)),
                             saved,
                         ) {
-                            (Some("track"), true) => gettext(self.locale, "Added to Liked Songs"),
-                            (Some("track"), false) => {
+                            (Some("track" | "local"), true) => {
+                                gettext(self.locale, "Added to Liked Songs")
+                            }
+                            (Some("track" | "local"), false) => {
                                 gettext(self.locale, "Removed from Liked Songs")
                             }
                             (Some("artist"), true) => gettext(self.locale, "Following artist"),
@@ -11543,7 +11588,11 @@ impl App {
             }
             ApiResponse::Contains { uris, result } => {
                 for uri in &uris {
-                    self.saved_pending.remove(uri);
+                    // A local file the session could not answer for waits for
+                    // the next session instead of being asked over and over.
+                    if result.is_ok() || !uri.starts_with(LOCAL_URI_PREFIX) {
+                        self.saved_pending.remove(uri);
+                    }
                 }
                 if let Ok(flags) = result {
                     for (uri, flag) in uris.into_iter().zip(flags) {
@@ -16058,7 +16107,7 @@ impl App {
                     items.iter().cloned().map(|item| PlaylistItem {
                         added_at: added_at.clone(),
                         added_by: added_by.clone(),
-                        is_local: false,
+                        is_local: item.uri().starts_with(LOCAL_URI_PREFIX),
                         item: Some(item),
                         track: None,
                     }),
@@ -39594,6 +39643,41 @@ mod tests {
                 .is_some_and(|toast| { toast.message.starts_with("Couldn't update your library") })
         );
         app.backend.shutdown();
+    }
+
+    /// A local file shows as liked at once, and only the playback session is
+    /// asked whether it is.
+    #[test]
+    fn a_local_file_is_liked_and_its_state_waits_for_the_session() {
+        let uri = "spotify:local:::jos:116";
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.local_ready = false;
+        app.request_contains(vec![uri.into()]);
+        assert!(!app.saved_pending.contains(uri));
+        app.local_ready = true;
+        app.request_contains(vec![uri.into()]);
+        assert!(app.saved_pending.contains(uri));
+        app.handle_api(ApiResponse::Contains {
+            uris: vec![uri.into()],
+            result: Err(crate::api::ApiError::Network("late".into())),
+        });
+        assert!(app.saved_pending.contains(uri));
+
+        app.apply(Action::ToggleSaved(uri.into()), &egui::Context::default());
+        assert_eq!(app.is_saved(uri), Some(true));
+        app.handle_api(ApiResponse::SavedChanged {
+            uris: vec![uri.into()],
+            saved: true,
+            done: 1,
+            result: Ok(()),
+        });
+        assert_eq!(app.is_saved(uri), Some(true));
+        assert!(
+            app.toasts
+                .last()
+                .is_some_and(|toast| toast.message == "Added to Liked Songs")
+        );
     }
 
     fn store_track(app: &mut App, id: &str) {

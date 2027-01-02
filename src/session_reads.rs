@@ -369,7 +369,7 @@ const LIBRARY_ITEMS: usize = 50;
 /// rootlist instead.
 fn library_set(uri: &str) -> Option<&'static str> {
     match crate::util::uri_kind(uri)? {
-        "track" | "album" => Some("collection"),
+        "track" | "album" | "local" => Some("collection"),
         "artist" => Some("artist"),
         "show" => Some("show"),
         "episode" => Some("listenlater"),
@@ -390,7 +390,8 @@ fn library_runs(uris: &[String]) -> anyhow::Result<Vec<(&'static str, &[String])
 
 /// Saves or removes songs, albums, artists, shows and episodes through the
 /// collection service of Spotify's apps, for when the Web API is out of
-/// quota. `done` counts the ones Spotify took, in order.
+/// quota, and for `spotify:local:` files, which it always refuses. `done`
+/// counts the ones Spotify took, in order.
 pub async fn set_saved(
     session: &Session,
     uris: &[String],
@@ -810,6 +811,46 @@ pub async fn remove_playlist_rows(
         .map(|revision| snapshot(&revision)))
 }
 
+/// Adds `uris` in order, at `position` or at the end, through Spotify's
+/// playlist service: the Web API rejects `spotify:local:` files with
+/// "Invalid base62 id". Returns the new snapshot when Spotify reports it.
+pub async fn add_playlist_rows(
+    session: &Session,
+    id: &str,
+    uris: &[String],
+    position: Option<u32>,
+) -> anyhow::Result<Option<String>> {
+    let list = window(session, id, 0, 0)
+        .await
+        .map_err(|failure| match failure {
+            Failure::Definitive(error) => anyhow::anyhow!("{error}"),
+            Failure::Retry(error) => error,
+        })?;
+    let changes = addition_changes(
+        &list.revision,
+        &session.username(),
+        jiff::Timestamp::now().as_millisecond(),
+        uris,
+        position,
+    );
+    // librespot sends a change once: it is not idempotent.
+    let bytes = session
+        .spclient()
+        .post_playlist_changes(&SpotifyId::from_base62(id)?, &changes)
+        .await
+        .map_err(|error| match error.kind {
+            ErrorKind::Aborted => {
+                anyhow::anyhow!("The playlist changed meanwhile. Check it and try again.")
+            }
+            _ => anyhow::anyhow!("Spotify did not add the song: {error}"),
+        })?;
+    Ok(SelectedListContent::parse_from_bytes(&bytes)
+        .ok()
+        .map(|answer| answer.revision().to_vec())
+        .filter(|revision| !revision.is_empty())
+        .map(|revision| snapshot(&revision)))
+}
+
 /// The requested songs a playlist already holds, in the order asked. The
 /// session reads the list's URIs a thousand rows at a time with no song
 /// details, where the Web API pages fifty rows with every field.
@@ -978,7 +1019,7 @@ fn removal_changes(
     timestamp_ms: i64,
     indices: &[(u32, String)],
 ) -> librespot_protocol::playlist4_external::ListChanges {
-    use librespot_protocol::playlist4_external::{ChangeInfo, Delta, ListChanges, Op, Rem, op};
+    use librespot_protocol::playlist4_external::{Op, Rem, op};
     let ops = indices
         .iter()
         .map(|(index, uri)| {
@@ -994,6 +1035,50 @@ fn removal_changes(
             op
         })
         .collect();
+    list_changes(revision, user, timestamp_ms, ops)
+}
+
+/// One change that adds `uris` together, in order, at `position` or at the
+/// end of the list.
+fn addition_changes(
+    revision: &[u8],
+    user: &str,
+    timestamp_ms: i64,
+    uris: &[String],
+    position: Option<u32>,
+) -> librespot_protocol::playlist4_external::ListChanges {
+    use librespot_protocol::playlist4_external::{Add, ItemAttributes, Op, op};
+    let mut add = Add::new();
+    match position {
+        Some(position) => add.set_from_index(position as i32),
+        None => add.set_add_last(true),
+    }
+    add.items = uris
+        .iter()
+        .map(|uri| {
+            let mut attributes = ItemAttributes::new();
+            attributes.set_added_by(user.to_string());
+            attributes.set_timestamp(timestamp_ms);
+            let mut item = Item::new();
+            item.set_uri(uri.clone());
+            item.attributes = protobuf::MessageField::some(attributes);
+            item
+        })
+        .collect();
+    let mut op = Op::new();
+    op.set_kind(op::Kind::ADD);
+    op.add = protobuf::MessageField::some(add);
+    list_changes(revision, user, timestamp_ms, vec![op])
+}
+
+/// `ops` as one change by `user`, based on `revision`.
+fn list_changes(
+    revision: &[u8],
+    user: &str,
+    timestamp_ms: i64,
+    ops: Vec<librespot_protocol::playlist4_external::Op>,
+) -> librespot_protocol::playlist4_external::ListChanges {
+    use librespot_protocol::playlist4_external::{ChangeInfo, Delta, ListChanges};
     let mut info = ChangeInfo::new();
     info.set_user(user.to_string());
     info.set_timestamp(timestamp_ms);
@@ -3027,6 +3112,32 @@ mod tests {
     }
 
     #[test]
+    fn addition_changes_add_rows_in_order_where_asked() {
+        let local = "spotify:local:::jos:116";
+        let uris = [local.to_string(), TRACK.to_string()];
+        for position in [None, Some(3)] {
+            let changes = addition_changes(b"revision", "dummy-user", 1_700, &uris, position);
+            let decoded = librespot_protocol::playlist4_external::ListChanges::parse_from_bytes(
+                &changes.write_to_bytes().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(decoded.base_revision(), b"revision");
+            let op = &decoded.deltas[0].ops[0];
+            assert_eq!(
+                op.kind(),
+                librespot_protocol::playlist4_external::op::Kind::ADD
+            );
+            assert_eq!(op.add.add_last(), position.is_none());
+            assert_eq!(op.add.has_from_index(), position.is_some());
+            assert_eq!(op.add.from_index(), position.unwrap_or(0) as i32);
+            let added: Vec<&str> = op.add.items.iter().map(|item| item.uri()).collect();
+            assert_eq!(added, [local, TRACK]);
+            assert_eq!(op.add.items[0].attributes.added_by(), "dummy-user");
+            assert_eq!(op.add.items[0].attributes.timestamp(), 1_700);
+        }
+    }
+
+    #[test]
     fn removal_changes_remove_rows_by_index_against_the_revision() {
         let changes = removal_changes(
             b"revision",
@@ -5001,6 +5112,9 @@ mod library_tests {
         let many = vec!["spotify:track:a".to_string(); LIBRARY_ITEMS + 1];
         assert_eq!(library_runs(&many).unwrap().len(), 2);
         assert!(library_runs(&uris(&["spotify:playlist:p"])).is_err());
+        // A local file is a liked song, even without an artist or album.
+        let local = uris(&["spotify:local:::jos:116"]);
+        assert_eq!(library_runs(&local).unwrap(), [("collection", &local[..])]);
     }
 
     #[test]
