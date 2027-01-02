@@ -103,11 +103,15 @@ not consume a queue row or restore an older queue saved on this computer.
    when paused. Spotify does not let Spotifast insert at the front of another
    device's queue.
 
-   A local file from a playlist queues like any other song, but only while
-   this computer is the active player and the local files folder holds it:
-   Spotify's queue refuses local files, so this computer's player queues
-   them itself. Otherwise **Add to queue** and **Play next** are disabled
-   for it, and a selection queues its other songs.
+   A local file queues like any other song, but only while this computer is
+   the active player and the local files folder holds it: Spotify's queue
+   refuses local files, so this computer's player queues them itself. While
+   Soloist plays, **Add to queue** works too if playback on this computer is
+   connected: the built-in player plays the file in its turn, then Soloist
+   carries on with the songs that were coming and the playlist, album or
+   Liked Songs they came from. Otherwise **Add to queue** is disabled for it,
+   and a selection queues its other songs. **Play next** still needs the
+   built-in player to be the active one.
 
    Since 0.9.0, an album's **Add to queue** adds its playable songs
    in album order, including repeated songs. This also works for singles and

@@ -15239,6 +15239,13 @@ impl App {
             .iter()
             .map(|(uri, _)| self.queued_moments_ago(uri))
             .collect();
+        // Before any song goes to Spotify's queue, so none is in both.
+        if songs
+            .iter()
+            .any(|(uri, _)| uri.starts_with(LOCAL_URI_PREFIX))
+        {
+            self.mix_for_queued_file();
+        }
         let mut count = 0;
         for ((uri, label), repeat) in songs.into_iter().zip(repeats) {
             if !repeat {
@@ -15294,6 +15301,9 @@ impl App {
     fn queue_one(&mut self, uri: String, label: String, announce: bool) {
         if !self.can_queue(&uri) {
             return;
+        }
+        if uri.starts_with(LOCAL_URI_PREFIX) {
+            self.mix_for_queued_file();
         }
         let pending_start = self.pending_queue_adds.len();
         self.show_queued_song(&uri, &label);
@@ -15664,13 +15674,15 @@ impl App {
 
     /// Whether the song at `uri` can be queued. Spotify's queue refuses a
     /// `spotify:local:` URI, so a local file queues only on this computer's
-    /// active player, which plays it from the local files folder, and only
-    /// when the folder holds it (#1002). An episode only the podcast's
+    /// active player, or beside Soloist while it plays, and only when the
+    /// local files folder holds it (#1002). An episode only the podcast's
     /// subscribers can play is never queued: Spotify refuses its audio key.
     pub fn can_queue(&self, uri: &str) -> bool {
         (!uri.starts_with(LOCAL_URI_PREFIX)
-            || ((self.mix.is_some() || self.queue_locally_reorderable())
-                && self.local_file(uri).is_some()))
+            || (self.local_file(uri).is_some()
+                && (self.mix.is_some()
+                    || self.queue_locally_reorderable()
+                    || self.mix_can_take_file())))
             && !self.is_subscriber_only(uri)
     }
 
@@ -32979,6 +32991,124 @@ mod tests {
             "{commands:?}"
         );
         assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// A local file queues while Soloist plays Spotify songs: it comes next,
+    /// the songs already coming follow it in order, and the last of them is
+    /// played from its playlist, which goes on past what the queue showed.
+    #[test]
+    fn a_local_file_queues_behind_a_song_on_soloist() {
+        const FILE: &str = "spotify:local:::jos:116";
+        let (ctx, mut app) = listening_on_soloist("soloist-queues-local-file");
+        let track = |uri: &str| {
+            PlayableItem::Track(crate::api::models::Track {
+                uri: uri.into(),
+                duration_ms: 90_000,
+                ..Default::default()
+            })
+        };
+        app.local_ready = true;
+        app.local_device_id = Some("built-in".into());
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        app.local_files = Some((
+            "/music".into(),
+            Arc::new(LocalFiles::from(HashMap::from([(
+                local_file_key(FILE),
+                "/music/jos.mp3".into(),
+            )]))),
+        ));
+        assert!(!app.can_queue(FILE), "nothing plays to queue it behind");
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                device: Some(Device {
+                    id: Some("own".into()),
+                    ..Default::default()
+                }),
+                is_playing: true,
+                progress_ms: Some(1_000),
+                item: Some(track("spotify:track:a")),
+                context: Some(crate::api::models::Context {
+                    uri: "spotify:playlist:plain".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: Some(track("spotify:track:a")),
+            queue: ["spotify:track:b", "spotify:track:c", "spotify:track:d"]
+                .map(track)
+                .to_vec(),
+        });
+        assert!(app.can_queue(FILE));
+        assert!(!app.can_queue("spotify:local:Not:In:Folder:1"));
+        app.backend.take_queue_requests();
+        app.backend.take_player_commands();
+        app.backend.take_remote_play_requests();
+
+        app.apply(
+            Action::AddToQueue {
+                uri: FILE.into(),
+                label: "jos".into(),
+            },
+            &ctx,
+        );
+        let upcoming: Vec<String> = app
+            .queue
+            .get()
+            .unwrap()
+            .queue
+            .iter()
+            .map(|row| row.uri().to_owned())
+            .collect();
+        assert_eq!(
+            upcoming,
+            [
+                FILE,
+                "spotify:track:b",
+                "spotify:track:c",
+                "spotify:track:d"
+            ]
+        );
+        // The song goes on, and Spotify's queue is never given the file.
+        assert!(app.backend.take_queue_requests().is_empty());
+        assert!(app.backend.take_player_commands().is_empty());
+        assert!(app.backend.take_remote_play_requests().is_empty());
+
+        app.apply(Action::Next, &ctx);
+        let commands = app.backend.take_player_commands();
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PlayerCommand::Load(load) if load.uris == [FILE])),
+            "{commands:?}"
+        );
+        assert!(app.manual_queue.is_empty());
+
+        // Then the playlist's songs, all but the last as a plain list.
+        app.apply(Action::Next, &ctx);
+        let plays = format!("{:?}", app.backend.take_remote_play_requests());
+        assert!(
+            plays.contains("spotify:track:b") && plays.contains("spotify:track:c"),
+            "{plays}"
+        );
+        assert!(!plays.contains("spotify:track:d"), "{plays}");
+
+        // The last one is played from the playlist, which carries on.
+        app.apply(Action::Next, &ctx);
+        app.backend.take_remote_play_requests();
+        app.apply(Action::Next, &ctx);
+        let plays = format!("{:?}", app.backend.take_remote_play_requests());
+        assert!(
+            plays.contains("spotify:playlist:plain") && plays.contains("spotify:track:d"),
+            "{plays}"
+        );
+        assert!(app.mix.is_none());
         app.backend.shutdown();
     }
 

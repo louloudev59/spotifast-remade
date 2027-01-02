@@ -42,6 +42,9 @@ pub(super) struct Mix {
     stale: bool,
     /// Rows at the end the queue does not show.
     hidden: usize,
+    /// The rows are only the start of what the context still holds, so the
+    /// last one is handed back to the context, which carries on from it.
+    continues: bool,
     pub(super) shuffle: bool,
     pub(super) repeat: RepeatMode,
     /// When the current run was asked for, until its song plays.
@@ -246,16 +249,128 @@ impl App {
         }
     }
 
+    /// Whether a local file can join what Soloist plays: the songs it has
+    /// coming are known, and the built-in player is there for the file.
+    pub(super) fn mix_can_take_file(&self) -> bool {
+        self.mix.is_none()
+            && self.queued_play.is_none()
+            && matches!(self.queue, Loadable::Loaded(_))
+            && self.targets_own_soloist()
+            && self.mix_possible()
+            && self.now_playing_live().is_some()
+    }
+
+    /// Turns what Soloist plays into a mix, so that a local file can be
+    /// queued: Spotify's own queue refuses one. The song goes on playing and
+    /// the songs shown as coming keep their order.
+    pub(super) fn mix_for_queued_file(&mut self) {
+        if !self.mix_can_take_file() {
+            return;
+        }
+        let Some(now) = self.now_playing_live() else {
+            return;
+        };
+        let current = self
+            .now_playing_item()
+            .filter(|item| item.uri() == now.uri)
+            .unwrap_or_else(|| self.mix_item(&now.uri));
+        let mut rows = vec![current];
+        let queued = self.queued_rows_len();
+        if let Loadable::Loaded(queue) = &self.queue {
+            let upcoming = &queue.queue[queued..];
+            // A queue read before this song started still lists it.
+            let behind = queue
+                .currently_playing
+                .as_ref()
+                .is_some_and(|item| item.uri() != now.uri);
+            let first = upcoming
+                .iter()
+                .position(|row| behind && row.uri() == now.uri)
+                .map_or(0, |index| index + 1);
+            rows.extend(
+                upcoming[first..]
+                    .iter()
+                    .filter(|row| self.mix_can_play(row))
+                    .cloned(),
+            );
+        }
+        let context = self.playing_context_uri().unwrap_or_default();
+        let mut mix = Mix::new(context, false, 0, rows, 0, false, now.repeat);
+        mix.shuffle = now.shuffle;
+        mix.continues = true;
+        // Soloist holds its own order: the next song comes from this one.
+        mix.stale = true;
+        log::info!("mixing a queued local file into what Soloist plays");
+        self.mix = Some(mix);
+        self.mix_take_queued_songs();
+        self.mix_show_queue();
+    }
+
+    /// The play that carries on with the mix's context from its last row,
+    /// when the rows were only the start of it.
+    fn mix_continuation(&self) -> Option<PlayRequest> {
+        let mix = self.mix.as_ref().filter(|mix| mix.continues)?;
+        let last = mix.rows.last()?.uri();
+        if is_file(last) || mix.context.is_empty() {
+            return None;
+        }
+        let request = PlayRequest::context(mix.context.clone()).starting_at_uri(last);
+        let id = util::uri_id(&mix.context)?;
+        // A recommendation that follows the end is not in the context.
+        let holds = match util::uri_kind(&mix.context) {
+            _ if plays_liked_songs(&request) => true,
+            Some("playlist") => self.playlist_pages.get(id).is_none_or(|page| {
+                !page.items.is_complete()
+                    || page
+                        .items
+                        .items
+                        .iter()
+                        .filter_map(PlaylistItem::playable)
+                        .any(|item| item.uri() == last)
+            }),
+            Some("album") => self.album_pages.get(id).is_none_or(|page| {
+                !page.tracks.is_complete()
+                    || page.tracks.items.iter().any(|track| track.uri == last)
+            }),
+            Some("show") => true,
+            // Spotify starts no other kind at a chosen song.
+            _ => false,
+        };
+        holds.then_some(request)
+    }
+
     /// Hands the run starting at row `at` to the player that can play it.
     fn mix_send(&mut self, at: usize, position_ms: u32) {
+        let continuation = self.mix_continuation();
         let Some(mix) = &mut self.mix else {
             return;
         };
+        if let Some(mut request) = continuation.clone()
+            && at + 1 == mix.rows.len()
+        {
+            let (shuffle, repeat) = (mix.shuffle, mix.repeat);
+            log::info!("mix: {} carries on", mix.context);
+            self.mix = None;
+            if self.local.is_active() && self.local.playback == Playback::Playing {
+                self.backend.player(PlayerCommand::Toggle);
+            }
+            self.hand_to_soloist();
+            request.position_ms = position_ms;
+            self.start_play(request, shuffle);
+            // Soloist was told to play its part once and in order.
+            if repeat != RepeatMode::Off {
+                self.set_repeat(repeat);
+            }
+            return;
+        }
         // Whether the player leaves songs of its run behind.
         let skips = mix.stale || mix.near_end.is_none();
         mix.at = at;
         mix.from = at;
         mix.until = run_end(&mix.rows, at);
+        if continuation.is_some() {
+            mix.until = mix.until.min(mix.rows.len() - 1);
+        }
         mix.stale = false;
         mix.starting = Some(Instant::now());
         mix.near_end = None;
@@ -817,6 +932,7 @@ impl Mix {
             from: at,
             stale: false,
             hidden: 0,
+            continues: false,
             shuffle,
             repeat,
             starting: None,
