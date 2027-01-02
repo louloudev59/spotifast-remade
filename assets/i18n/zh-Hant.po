@@ -382,6 +382,11 @@ msgstr "關閉"
 msgid "Save as a playlist"
 msgstr "另存為播放清單"
 
+#. Translators: Button. Draws a new order for the shuffled songs coming up.
+#: src/ui/queue.rs
+msgid "Shuffle again"
+msgstr "重新隨機排序"
+
 #: src/ui/queue.rs:315
 msgid "Clear queue"
 msgstr "清除待播清單"

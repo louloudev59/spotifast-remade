@@ -5,7 +5,7 @@
 //! `set_queue` command. The list comes from the state Spotify pushes to every
 //! device of the account, so its rows keep the ids the device gave them.
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use librespot_core::Session;
 use librespot_protocol::{connect::Cluster, player::ProvidedTrack};
@@ -30,6 +30,11 @@ pub enum QueueEdit {
         uri: String,
         to: usize,
         queued: bool,
+    },
+    /// Draws another order for the context's songs. The ones passed over go
+    /// last, each with the last time it was.
+    Reshuffle {
+        passed: HashMap<String, u32>,
     },
 }
 
@@ -109,6 +114,16 @@ fn edited(tracks: &[ProvidedTrack], edit: &QueueEdit) -> Option<Vec<ProvidedTrac
             tracks.insert(if target > source { target - 1 } else { target }, track);
             Some(tracks)
         }
+        QueueEdit::Reshuffle { passed } => {
+            let own = |track: &ProvidedTrack| track.provider == "context" && !hidden(track);
+            if let Some(from) = tracks.iter().position(own) {
+                // Past a delimiter the list goes round again.
+                let len = tracks[from..].iter().take_while(|track| own(track)).count();
+                tracks[from..from + len]
+                    .sort_by_key(|track| passed.get(&track.uri).copied().unwrap_or(0));
+            }
+            Some(tracks)
+        }
     }
 }
 
@@ -134,6 +149,89 @@ fn command(cluster: &Cluster, next: &[ProvidedTrack], id: &str) -> Value {
      "logging_params": { "command_id": id },
         }
     })
+}
+
+fn shuffle_command(on: bool, id: &str) -> Value {
+    json!({
+        "command": {
+     "endpoint": "set_shuffling_context",
+     "value": on,
+     "logging_params": { "command_id": id },
+        }
+    })
+}
+
+fn command_id() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
+/// Sends one command to the device that plays.
+async fn post(
+    session: &Session,
+    own_device: &str,
+    device: &str,
+    body: &Value,
+) -> Result<(), String> {
+    let body = body.to_string();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    let endpoint = format!("/connect-state/v1/player/command/from/{own_device}/to/{device}");
+    let spclient = session.spclient();
+    let request = spclient.request(
+        &reqwest::Method::POST,
+        &endpoint,
+        Some(headers),
+        Some(body.as_bytes()),
+    );
+    tokio::time::timeout(TIMEOUT, request)
+        .await
+        .map_err(|_| "Spotify took too long to answer".to_string())?
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Turns shuffle off and on again, as a device only draws a new order when
+/// shuffle comes on, and waits for it to publish that order.
+async fn shuffle_again(
+    session: &Session,
+    own_device: &str,
+    device: &str,
+    clusters: &watch::Sender<Option<Cluster>>,
+) -> Result<(), String> {
+    for on in [false, true] {
+        let mut updates = clusters.subscribe();
+        updates.mark_unchanged();
+        let before = clusters
+            .borrow()
+            .as_ref()
+            .map(|cluster| cluster.player_state.next_tracks.clone())
+            .unwrap_or_default();
+        let body = shuffle_command(on, &command_id());
+        if let Err(error) = post(session, own_device, device, &body).await {
+            if !on {
+                return Err(error);
+            }
+            // Shuffle must not stay off.
+            log::warn!("connect queue: turning shuffle on again: {error}");
+            post(session, own_device, device, &body).await?;
+        }
+        let seen = tokio::time::timeout(
+            CONFIRM,
+            updates.wait_for(|now| {
+                now.as_ref().is_some_and(|now| {
+                    now.player_state.options.shuffling_context == on
+                        && !same_songs(&now.player_state.next_tracks, &before)
+                })
+            }),
+        )
+        .await
+        .is_ok_and(|seen| seen.is_ok());
+        log::info!("connect queue: shuffle {on}, new order seen: {seen}");
+    }
+    Ok(())
 }
 
 fn same_songs(one: &[ProvidedTrack], other: &[ProvidedTrack]) -> bool {
@@ -166,29 +264,35 @@ pub async fn send(
     if device.is_empty() || device == own_device {
         return Err("no other device is playing".into());
     }
+    if matches!(edit, QueueEdit::Reshuffle { .. }) {
+        shuffle_again(session, own_device, &device, clusters).await?;
+        // The order is new already: this only puts the songs passed over last.
+        if let Err(error) = send_list(session, own_device, &device, clusters, edit).await {
+            log::warn!("connect queue: songs passed over stay in place: {error}");
+        }
+        return Ok(());
+    }
+    send_list(session, own_device, &device, clusters, edit).await
+}
+
+async fn send_list(
+    session: &Session,
+    own_device: &str,
+    device: &str,
+    clusters: &watch::Sender<Option<Cluster>>,
+    edit: &QueueEdit,
+) -> Result<(), String> {
+    let cluster = clusters
+        .borrow()
+        .clone()
+        .filter(|cluster| cluster.active_device_id == device)
+        .ok_or("another device started playing")?;
     let next = edited(&cluster.player_state.next_tracks, edit)
         .ok_or("the song is no longer in the queue")?;
-    let id = format!("{:032x}", rand::random::<u128>());
-    let body = command(&cluster, &next, &id).to_string();
-    let mut headers = reqwest::header::HeaderMap::new();
-    headers.insert(
-        reqwest::header::CONTENT_TYPE,
-        reqwest::header::HeaderValue::from_static("application/json"),
-    );
-    let endpoint = format!("/connect-state/v1/player/command/from/{own_device}/to/{device}");
+    let body = command(&cluster, &next, &command_id());
     let mut updates = clusters.subscribe();
     updates.mark_unchanged();
-    let spclient = session.spclient();
-    let request = spclient.request(
-        &reqwest::Method::POST,
-        &endpoint,
-        Some(headers),
-        Some(body.as_bytes()),
-    );
-    tokio::time::timeout(TIMEOUT, request)
-        .await
-        .map_err(|_| "Spotify took too long to answer".to_string())?
-        .map_err(|error| error.to_string())?;
+    post(session, own_device, device, &body).await?;
     let confirmed = tokio::time::timeout(
         CONFIRM,
         updates.wait_for(|now| {
@@ -255,6 +359,38 @@ mod tests {
         };
         let after = edited(&list(), &edit).unwrap();
         assert_eq!(uris(&after), ["b", "spotify:delimiter", "d"]);
+    }
+
+    #[test]
+    fn songs_passed_over_go_behind_the_new_ones() {
+        let mut list = vec![track("mine", "queue")];
+        list.extend(["old", "new1", "older", "new2"].map(|uri| track(uri, "context")));
+        list.push(track("spotify:delimiter", "context"));
+        list.push(track("new3", "context"));
+        let edit = QueueEdit::Reshuffle {
+            passed: HashMap::from([("old".into(), 2), ("older".into(), 1), ("mine".into(), 1)]),
+        };
+        let after = edited(&list, &edit).unwrap();
+        assert_eq!(
+            uris(&after),
+            [
+                "mine",
+                "new1",
+                "new2",
+                "older",
+                "old",
+                "spotify:delimiter",
+                "new3"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_shuffle_command_is_one_a_device_understands() {
+        use librespot_core::dealer::protocol::Command;
+        let body = shuffle_command(true, "id");
+        let read: Command = serde_json::from_value(body["command"].clone()).unwrap();
+        assert!(matches!(read, Command::SetShufflingContext(read) if read.value));
     }
 
     #[test]

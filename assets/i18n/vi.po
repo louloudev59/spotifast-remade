@@ -382,6 +382,11 @@ msgstr "Đóng"
 msgid "Save as a playlist"
 msgstr "Lưu thành danh sách phát"
 
+#. Translators: Button. Draws a new order for the shuffled songs coming up.
+#: src/ui/queue.rs
+msgid "Shuffle again"
+msgstr "Trộn lại"
+
 #: src/ui/queue.rs:315
 msgid "Clear queue"
 msgstr "Xóa hàng đợi"

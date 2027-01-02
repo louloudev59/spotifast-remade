@@ -1211,6 +1211,7 @@ pub struct App {
     shuffle_wanted: bool,
     /// New songs mixed into the shuffled ones.
     smart_shuffle: smart_shuffle::SmartShuffle,
+    reshuffle: reshuffle::Reshuffle,
     /// The repeat mode saved by the last run, which the first local load
     /// starts with: the engine starts at off.
     repeat_wanted: RepeatMode,
@@ -1988,6 +1989,7 @@ impl App {
             local_edits,
             shuffle_wanted: session.shuffle_on,
             smart_shuffle: smart_shuffle::SmartShuffle::restored(session.smart_shuffle),
+            reshuffle: Default::default(),
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
             unavailable_at: Vec::new(),
@@ -3988,7 +3990,12 @@ impl App {
                     generation,
                     result,
                 } => self.receive_radio(&seed, generation, result),
-                Event::QueueEdited(result) => self.receive_queue_edited(result),
+                Event::QueueEdited { reshuffled, result } => {
+                    if reshuffled {
+                        self.reshuffle_answered();
+                    }
+                    self.receive_queue_edited(result);
+                }
                 Event::SmartShuffle { generation, result } => {
                     self.receive_smart_songs(generation, result);
                 }
@@ -4838,6 +4845,7 @@ impl App {
         self.saved_recordings.clear();
         self.saved_writes.clear();
         self.queue = Loadable::NotLoaded;
+        self.reshuffle = Default::default();
         self.queue_shuffle_pending = None;
         self.queue_reorder_pending = None;
         self.queue_removed = None;
@@ -9328,6 +9336,9 @@ impl App {
 
     /// Whether a fetched queue predates the latest local change.
     fn queue_fetch_is_stale(&self, fetched: &Queue) -> bool {
+        if self.reshuffle_unsettled() {
+            return true;
+        }
         if self.queue_stale_retries >= QUEUE_STALE_RETRIES {
             return false;
         }
@@ -10383,6 +10394,7 @@ impl App {
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
+                self.finish_reshuffle();
                 if let Some(queue) = self.queue.get() {
                     let uris: Vec<String> = queue
                         .queue
@@ -13368,6 +13380,7 @@ impl App {
         // starts first; otherwise choose a random starting track.
         let mut request = request;
         self.queue_shuffle_pending = None;
+        self.forget_reshuffle();
         if shuffle_first {
             self.shuffle_wanted = true;
             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
@@ -16387,6 +16400,7 @@ impl App {
                     | Action::InsertInQueue { .. }
                     | Action::RemoveFromQueue { .. }
                     | Action::ClearQueue
+                    | Action::ReshuffleQueue
             )
         {
             if queued_toggle {
@@ -17261,6 +17275,7 @@ impl App {
                 self.backend.send(Command::DiscoverReceivers);
             }
             Action::ClearQueue => self.clear_queue(),
+            Action::ReshuffleQueue => self.reshuffle_queue(),
             Action::SaveQueueAsPlaylist => self.save_queue_as_playlist(),
             Action::SaveRadio(seed) => self.save_radio(&seed),
             Action::SetHiddenInPlaylist {
@@ -20431,6 +20446,7 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
 
 mod player_mix;
 mod radio;
+mod reshuffle;
 mod smart_shuffle;
 pub use smart_shuffle::NextUp;
 
@@ -31220,6 +31236,134 @@ mod tests {
             .collect()
     }
 
+    fn reshuffle_passes(app: &App) -> HashMap<String, u32> {
+        match app.backend.take_queue_edits().pop() {
+            Some(QueueEdit::Reshuffle { passed }) => passed,
+            other => panic!("not a reshuffle: {other:?}"),
+        }
+    }
+
+    /// Shuffle again asks the playing device for a new order, and shows the
+    /// old one no more until it answers.
+    #[test]
+    fn shuffle_again_replaces_what_another_device_plays_next() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_connect_queue();
+        assert!(!app.can_reshuffle(), "not shuffled");
+        let state = &mut app.remote.as_mut().unwrap().state;
+        state.shuffle_state = true;
+        state.item = Some(PlayableItem::Track(smart_song("playing")));
+        app.shuffle_wanted = true;
+        assert!(app.can_reshuffle());
+        let queued = app.queued_rows_len();
+        app.apply(Action::ReshuffleQueue, &ctx);
+        let passed = reshuffle_passes(&app);
+        assert_eq!(passed.len(), 3, "the songs queued by hand stay");
+        assert_eq!(passed["spotify:track:x"], 1);
+        assert!(app.reshuffling() && !app.can_reshuffle());
+
+        // A read from between the two orders is not shown.
+        let answer = |ids: [&str; 6]| {
+            let uris = ids.map(|id| ["spotify:track:", id].concat());
+            let Loadable::Loaded(queue) = loaded_queue(
+                "spotify:track:playing",
+                &uris.each_ref().map(String::as_str),
+            ) else {
+                unreachable!()
+            };
+            queue
+        };
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(answer(["a", "b", "c", "p", "q", "r"])),
+        });
+        assert_eq!(row_names(&app), "abcxyz");
+
+        app.reshuffle_answered();
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(answer(["a", "b", "c", "u", "v", "w"])),
+        });
+        assert_eq!(row_names(&app), "abcuvw");
+        assert_eq!(app.queued_rows_len(), queued);
+        assert!(!app.reshuffling());
+
+        // Songs passed over earlier are still remembered.
+        app.apply(Action::ReshuffleQueue, &ctx);
+        let passed = reshuffle_passes(&app);
+        assert_eq!(
+            (passed["spotify:track:x"], passed["spotify:track:u"]),
+            (1, 2)
+        );
+    }
+
+    /// The built-in player draws from every song, so the ones passed over are
+    /// taken out of its new order.
+    #[test]
+    fn shuffle_again_on_this_computer_drops_the_songs_passed_over() {
+        let ctx = egui::Context::default();
+        let mut app = smart_app();
+        app.local.shuffle = true;
+        app.shuffle_wanted = true;
+        let rows = |ids: &[&str]| {
+            let uris: Vec<String> = ids
+                .iter()
+                .map(|id| ["spotify:track:", id].concat())
+                .collect();
+            loaded_queue(
+                "spotify:track:a",
+                &uris.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+        };
+        app.queue = rows(&["b", "c", "d"]);
+        app.backend.take_player_commands();
+        app.apply(Action::ReshuffleQueue, &ctx);
+        assert_eq!(
+            app.backend.take_player_commands(),
+            [PlayerCommand::Shuffle(true)]
+        );
+        let Loadable::Loaded(fetched) = rows(&["e", "c", "f", "g", "h", "i"]) else {
+            unreachable!()
+        };
+        let seq = app.queue_seq;
+        app.handle_api(ApiResponse::Queue {
+            seq,
+            result: Ok(fetched),
+        });
+        assert_eq!(row_names(&app), "efghi");
+        assert_eq!(
+            app.backend.take_player_commands(),
+            [PlayerCommand::RemoveNextTrack {
+                index: 1,
+                uri: "spotify:track:c".into()
+            }]
+        );
+        app.backend.shutdown();
+    }
+
+    #[test]
+    fn shuffle_again_plans_other_new_songs() {
+        let ctx = egui::Context::default();
+        let mut app = smart_app();
+        app.local.shuffle = true;
+        app.shuffle_wanted = true;
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &["spotify:track:b", "spotify:track:c", "spotify:track:d"],
+        );
+        for id in ["new1", "new2", "new3"] {
+            app.saved.insert(format!("spotify:track:{id}"), false);
+        }
+        app.cycle_shuffle();
+        answer_smart(&mut app, &["new1", "new2", "new3"]);
+        assert_eq!(next_up(&app), ["b", "+new1", "c", "d", "+new2"]);
+        app.apply(Action::ReshuffleQueue, &ctx);
+        assert_eq!(next_up(&app), ["b", "+new3", "c", "d"]);
+        app.backend.shutdown();
+    }
+
     #[test]
     fn another_devices_queue_is_edited_over_connect() {
         let ctx = egui::Context::default();
@@ -32994,13 +33138,12 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// A local file queues while Soloist plays Spotify songs: it comes next,
-    /// the songs already coming follow it in order, and the last of them is
-    /// played from its playlist, which goes on past what the queue showed.
-    #[test]
-    fn a_local_file_queues_behind_a_song_on_soloist() {
-        const FILE: &str = "spotify:local:::jos:116";
-        let (ctx, mut app) = listening_on_soloist("soloist-queues-local-file");
+    const QUEUED_FILE: &str = "spotify:local:::jos:116";
+
+    /// A song of a playlist plays on Soloist, and b, c and d follow.
+    fn soloist_with_a_local_file(name: &str) -> (egui::Context, App) {
+        const FILE: &str = QUEUED_FILE;
+        let (ctx, mut app) = listening_on_soloist(name);
         let track = |uri: &str| {
             PlayableItem::Track(crate::api::models::Track {
                 uri: uri.into(),
@@ -33045,6 +33188,44 @@ mod tests {
                 .map(track)
                 .to_vec(),
         });
+        (ctx, app)
+    }
+
+    /// A mix draws its own order, behind the songs queued by hand.
+    #[test]
+    fn shuffle_again_keeps_a_queued_local_file_first() {
+        const FILE: &str = QUEUED_FILE;
+        let (ctx, mut app) = soloist_with_a_local_file("soloist-reshuffles-mix");
+        app.apply(
+            Action::AddToQueue {
+                uri: FILE.into(),
+                label: "jos".into(),
+            },
+            &ctx,
+        );
+        app.mix.as_mut().unwrap().shuffle = true;
+        app.reshuffle = Default::default();
+        assert!(app.can_reshuffle());
+        app.apply(Action::ReshuffleQueue, &ctx);
+        let mut rows = queue_uris(&app).1;
+        assert_eq!(rows.remove(0), FILE);
+        rows.sort();
+        assert_eq!(
+            rows,
+            ["spotify:track:b", "spotify:track:c", "spotify:track:d"]
+        );
+        assert!(!app.reshuffling(), "the order is known at once");
+        assert!(app.backend.take_queue_edits().is_empty());
+        app.backend.shutdown();
+    }
+
+    /// A local file queues while Soloist plays Spotify songs: it comes next,
+    /// the songs already coming follow it in order, and the last of them is
+    /// played from its playlist, which goes on past what the queue showed.
+    #[test]
+    fn a_local_file_queues_behind_a_song_on_soloist() {
+        const FILE: &str = QUEUED_FILE;
+        let (ctx, mut app) = soloist_with_a_local_file("soloist-queues-local-file");
         assert!(app.can_queue(FILE));
         assert!(!app.can_queue("spotify:local:Not:In:Folder:1"));
         app.backend.take_queue_requests();

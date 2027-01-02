@@ -591,6 +591,47 @@ impl App {
         true
     }
 
+    /// Draws another order for the songs still to play, those in `passed`
+    /// last. Returns whether a mix plays.
+    pub(super) fn mix_reshuffle(&mut self, passed: &HashMap<String, u32>) -> bool {
+        let Some(mix) = &self.mix else {
+            return false;
+        };
+        // A mix made for a queued file only knows the songs that were coming.
+        let listed: Vec<PlayableItem> = if mix.continues {
+            self.mix_rows(&mix.context, 0)
+                .into_iter()
+                .map(|(_, row)| row)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let queued = self.manual_queue.len();
+        let Some(mix) = &mut self.mix else {
+            return false;
+        };
+        let next = (mix.at + 1 + queued).min(mix.rows.len());
+        if !listed.is_empty() {
+            mix.original = listed.iter().map(|row| row.uri().to_owned()).collect();
+            let known: std::collections::HashSet<String> =
+                mix.rows.iter().map(|row| row.uri().to_owned()).collect();
+            let more = listed.into_iter().filter(|row| !known.contains(row.uri()));
+            mix.rows.extend(more);
+        }
+        let coming = &mut mix.rows[next..];
+        coming.shuffle(&mut rand::rng());
+        coming.sort_by_key(|row| passed.get(row.uri()).copied().unwrap_or(0));
+        // The context carries on from the last row, which it must know.
+        if mix.continues
+            && let Some(last) = coming.iter().rposition(|row| !is_file(row.uri()))
+        {
+            coming[last..].rotate_left(1);
+        }
+        mix.stale = true;
+        self.mix_show_queue();
+        true
+    }
+
     /// Keeps the repeat mode here, as a player only knows its own run.
     /// Returns the mode that player gets, when a mix plays.
     pub(super) fn mix_set_repeat(&mut self, mode: RepeatMode) -> Option<RepeatMode> {

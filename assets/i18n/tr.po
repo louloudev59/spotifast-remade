@@ -386,6 +386,11 @@ msgstr "Kapat"
 msgid "Save as a playlist"
 msgstr "Çalma listesi olarak kaydet"
 
+#. Translators: Button. Draws a new order for the shuffled songs coming up.
+#: src/ui/queue.rs
+msgid "Shuffle again"
+msgstr "Yeniden karıştır"
+
 #: src/ui/queue.rs:315
 msgid "Clear queue"
 msgstr "Sırayı temizle"

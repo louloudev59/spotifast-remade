@@ -300,6 +300,27 @@ fn save_button(
         .clicked()
 }
 
+/// Draws another order for the shuffled songs coming up.
+fn reshuffle_button(app: &mut App, ui: &mut egui::Ui) {
+    if !app.can_reshuffle() {
+        return;
+    }
+    let palette = app.palette;
+    if theme::icon_button(
+        ui,
+        Icon::Shuffle,
+        18.0,
+        palette.secondary,
+        palette.text,
+        // Translators: Button. Draws a new order for the shuffled songs coming up.
+        &gettext(app.locale, "Shuffle again"),
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ReshuffleQueue);
+    }
+}
+
 /// Clears manual rows from the active local queue.
 fn clear_button(app: &mut App, ui: &mut egui::Ui) {
     if !app.can_clear_queue() {
@@ -601,17 +622,27 @@ fn contents(app: &mut App, ui: &mut egui::Ui, compact: bool) {
     // sent back whole: the built-in player cannot place a song among the
     // context's. The player bar's Queue button takes any song.
     if queue_len > queued_len {
-        theme::text(
-            ui,
-            gettext(
-                app.locale,
-                // Translators: Upcoming songs from the current playlist or album, after manually queued songs.
-                "Next up",
-            ),
-            theme::semibold(14.0),
-            palette.text,
-        );
+        ui.horizontal(|ui| {
+            theme::text(
+                ui,
+                gettext(
+                    app.locale,
+                    // Translators: Upcoming songs from the current playlist or album, after manually queued songs.
+                    "Next up",
+                ),
+                theme::semibold(14.0),
+                palette.text,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                reshuffle_button(app, ui);
+            });
+        });
         ui.add_space(4.0);
+        if app.reshuffling() {
+            // Only the player knows the new order, a moment from now.
+            widgets::loading_row(ui, &palette, app.locale);
+            return;
+        }
         // Smart shuffle's coming songs sit where they will play.
         let rows = app.next_up_rows(queued_len, queue_len);
         let songs = app.queue.get().map(|queue| queue.queue.as_slice());

@@ -1060,6 +1060,7 @@ pub enum Command {
     EditQueue(crate::connect_queue::QueueEdit),
     /// Internal: how an edit went, for the session it was asked in.
     QueueEdited {
+        reshuffled: bool,
         session_generation: u64,
         result: Result<(), String>,
     },
@@ -1314,7 +1315,11 @@ pub enum Event {
     /// Web API listed blank.
     PlaylistHeader(Box<crate::api::models::Playlist>),
     /// How an edit of another device's queue went.
-    QueueEdited(Result<(), String>),
+    QueueEdited {
+        /// Whether the edit drew a new order.
+        reshuffled: bool,
+        result: Result<(), String>,
+    },
     /// New songs for smart shuffle, for the request `generation`.
     SmartShuffle {
         generation: u64,
@@ -3484,10 +3489,11 @@ impl Worker {
                 Command::EditQueue(edit) => self.edit_queue(edit),
                 Command::QueueEdited {
                     session_generation,
+                    reshuffled,
                     result,
                 } => {
                     if self.signed_in && session_generation == *self.session.borrow() {
-                        self.emit(Event::QueueEdited(result));
+                        self.emit(Event::QueueEdited { reshuffled, result });
                     }
                 }
                 Command::SmartShuffleResolved {
@@ -5408,6 +5414,7 @@ impl Worker {
         let session_generation = *self.session.borrow();
         let commands = self.commands.clone();
         let engine = self.engine.clone();
+        let reshuffled = matches!(edit, crate::connect_queue::QueueEdit::Reshuffle { .. });
         tokio::spawn(async move {
             let result = match engine {
                 Some(engine) => engine.edit_queue(&edit).await,
@@ -5418,6 +5425,7 @@ impl Worker {
             }
             let _ = commands.send(Command::QueueEdited {
                 session_generation,
+                reshuffled,
                 result,
             });
         });

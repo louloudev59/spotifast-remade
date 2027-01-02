@@ -184,6 +184,16 @@ as every third song unless Settings says otherwise. Each moves to *Playing next*
 you have no songs of your own there. Playing one early adds it to the queue. Turning it off, or starting another playlist,
 takes a waiting suggestion back out on this computer.
 
+**Shuffle again**, the button beside the *Next up* heading, draws another
+order for the songs coming up while shuffle or smart shuffle is on. The
+playing song and your songs in *Playing next* stay. The order is drawn from
+the whole playlist, and the songs you passed over go behind the others, also
+when you press it several times. They only come back soon when the playlist
+has few others left. Smart shuffle plans other new songs too. The player
+makes the new order, so *Next up* shows that it is loading until the order
+is known. On another device, Soloist included, the button needs the playback
+session, like moving rows.
+
 11. **Rows of the queue move by dragging.** Within *Playing next* a row moves
     to where you drop it. A *Next up* row dropped in *Playing next* joins the
     songs you queued. With Soloist or another device playing, a *Next up* row

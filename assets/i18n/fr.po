@@ -420,6 +420,11 @@ msgstr "Fermer"
 msgid "Save as a playlist"
 msgstr "Enregistrer comme playlist"
 
+#. Translators: Button. Draws a new order for the shuffled songs coming up.
+#: src/ui/queue.rs
+msgid "Shuffle again"
+msgstr "Mélanger à nouveau"
+
 #: src/ui/queue.rs:315
 msgid "Clear queue"
 msgstr "Vider la file d’attente"

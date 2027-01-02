@@ -444,6 +444,24 @@ impl App {
         smart.offered.insert(uri.to_string());
     }
 
+    /// Plans other new songs than the ones on show.
+    pub(super) fn replace_smart_songs(&mut self) {
+        let total = self.queue.get().map_or(0, |queue| queue.queue.len());
+        if !self.smart_shuffle_on() {
+            return;
+        }
+        for row in self.next_up_rows(self.queued_rows_len(), total) {
+            if let NextUp::Planned(item) = row {
+                self.dismiss_smart_song(item.uri());
+            }
+        }
+        self.withdraw_smart_song();
+        if self.smart_shuffle.ideas.is_empty() {
+            self.smart_shuffle.tries = 0;
+            self.try_another_radio();
+        }
+    }
+
     /// Takes the waiting suggestion out of the queue, where it can be edited.
     fn withdraw_smart_song(&mut self) {
         let Some(uri) = self.smart_shuffle.pending.take() else {
